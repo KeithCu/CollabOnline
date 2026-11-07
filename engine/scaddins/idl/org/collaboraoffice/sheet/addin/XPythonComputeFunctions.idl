@@ -14,6 +14,7 @@
 
 #include <cpo/uno/XInterface.idl>
 #include <com/sun/star/lang/IllegalArgumentException.idl>
+#include <com/sun/star/table/CellAddress.idl>
 
 module org { module collaboraoffice { module sheet { module addin {
 
@@ -21,12 +22,15 @@ module org { module collaboraoffice { module sheet { module addin {
 interface XPythonComputeFunctions : cpo::uno::XInterface
 {
     /** Execute Python; returns XVolatileResult (interim Busy error, shown as #BUSY!, then a
-        ResultEvent). */
-    any getPy( [in] string code, [in] sequence<any> data )
+        ResultEvent). callerCell is filled by Calc with the calling cell's address (hidden from
+        the formula signature) or (-1, -1, -1) outside a document cell. */
+    any getPy( [in] com::sun::star::table::CellAddress callerCell,
+               [in] string code, [in] sequence<any> data )
         raises( com::sun::star::lang::IllegalArgumentException );
 
     /** Alias for getPy (display name PYTHON). */
-    any getPython( [in] string code, [in] sequence<any> data )
+    any getPython( [in] com::sun::star::table::CellAddress callerCell,
+                   [in] string code, [in] sequence<any> data )
         raises( com::sun::star::lang::IllegalArgumentException );
 };
 

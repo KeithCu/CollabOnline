@@ -99,12 +99,14 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -1350,6 +1352,11 @@ DocumentBroker::~DocumentBroker()
 
     // Do this early - to avoid operating on _childProcess from two threads.
     _poll->joinThread();
+
+#if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
+    LOG_ASSERT_MSG(_pythonComputeInFlight.empty(),
+                   "shutdownPythonCompute cancels every =PY() POST, and none starts after it");
+#endif
 
     for (const auto& [id, session] : _sessions)
     {
@@ -7232,12 +7239,16 @@ bool DocumentBroker::sendTextFrameToKit(const std::string& message)
 #if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
 namespace
 {
-/// =PY() requests POSTed at once per document; more wait, in order, in the per-document
-/// queue. The queue needs no cap of its own: the AddIn hands the kit at most
-/// 16 x max_payload_bytes of requests without a result (bridge.cxx kHandedOffPayloads).
+// Max concurrent =PY() POSTs per document. Excess requests wait FIFO as framed bodies.
+// The AddIn's hand-off budget (bridge.cxx kHandedOffPayloads) bounds the queue size.
 constexpr std::size_t MAX_PYTHON_COMPUTE_IN_FLIGHT = 8;
+// Max request id length in bytes. AddIn ids have the form "py-<n>".
+constexpr std::size_t MAX_PYTHON_COMPUTE_ID_BYTES = 256;
 /// Default of security.python_compute.timeout_secs, also used for a value <= 0.
 constexpr int DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS = 60;
+// Extra HTTP wait beyond script timeout, covering DNS, connect, and TLS to let the service's
+// own timeout reply arrive first.
+constexpr int PYTHON_COMPUTE_HTTP_TIMEOUT_SLACK_SECS = 5;
 /// Default of security.python_compute.max_payload_bytes, also used for a value <= 0.
 constexpr int DEFAULT_PYTHON_COMPUTE_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 
@@ -7246,6 +7257,13 @@ int pythonComputeMaxPayload()
     const int bytes = ConfigUtil::getConfigValue<int>("security.python_compute.max_payload_bytes",
                                                       DEFAULT_PYTHON_COMPUTE_MAX_PAYLOAD_BYTES);
     return bytes > 0 ? bytes : DEFAULT_PYTHON_COMPUTE_MAX_PAYLOAD_BYTES;
+}
+
+int pythonComputeTimeoutSec()
+{
+    const int secs = ConfigUtil::getConfigValue<int>("security.python_compute.timeout_secs",
+                                                     DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS);
+    return secs > 0 ? secs : DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS;
 }
 
 /// Strict UTF-8, as the AddIn decodes it: no overlong, surrogate or >U+10FFFF sequences.
@@ -7263,50 +7281,139 @@ bool isStrictUtf8(std::string_view str)
     return true;
 }
 
-/// Releases a request's in-flight slot exactly once, also if a handler never runs
-/// (only at teardown, when the kit goes away too).
-class PythonComputeSlot final
+// One multipart part of a =PY() request.
+struct PythonComputePart
 {
-public:
-    explicit PythonComputeSlot(std::function<void()> release)
-        : _release(std::move(release))
-    {
-    }
-    ~PythonComputeSlot() { release(); }
-    void release() noexcept
-    {
-        if (!_release)
-            return;
-        try
-        {
-            auto fn = std::move(_release);
-            _release = nullptr;
-            fn();
-        }
-        catch (const std::exception& ex)
-        {
-            LOG_ERR_S("Python compute: slot release failed: " << ex.what());
-        }
-    }
-
-private:
-    std::function<void()> _release;
+    std::string_view name;
+    std::string_view contentType;
+    std::string_view bytes; // points into the kit's message
 };
+
+// Content-Type for the meta part built and POSTed first by wsd.
+constexpr std::string_view PYTHON_COMPUTE_META_TYPE = "application/json";
+
+// Allowed kit frame parts besides id, POSTed verbatim. Add new kit parts here.
+constexpr std::pair<std::string_view, std::string_view> PYTHON_COMPUTE_PART_TYPES[]{
+    { "code", "text/plain; charset=utf-8" },
+    { "data", "application/json" },
+};
+
+const PythonComputePart* findPythonComputePart(const std::vector<PythonComputePart>& parts,
+                                               const std::string_view name)
+{
+    const auto it = std::find_if(parts.begin(), parts.end(),
+                                 [name](const PythonComputePart& part) { return part.name == name; });
+    return it != parts.end() ? &*it : nullptr;
+}
+
+// Parsed kit request frame with views into the kit's message.
+struct PythonComputeFrame
+{
+    std::string_view id;
+    std::vector<PythonComputePart> parts;
+};
+
+// Parse a kit frame ("pythoncompute: id=<n> <part>=<n> ...\n", then the id and part bytes in
+// header order). Return nullopt on unknown or repeated parts, missing, empty, oversized, or
+// non-UTF-8 id, or lengths not matching the payload.
+std::optional<PythonComputeFrame> parsePythonComputeFrame(const Message& payload)
+{
+    std::string_view rest(payload.data().data(), payload.data().size());
+    const std::size_t newline = rest.find('\n');
+    if (newline == std::string_view::npos)
+        return std::nullopt;
+    rest.remove_prefix(newline + 1);
+
+    PythonComputeFrame frame;
+    bool hasId = false;
+    const StringVector& tokens = payload.tokens(); // first line only
+    for (std::size_t i = 1; i < tokens.size(); ++i)
+    {
+        std::string name, value;
+        if (!COOLProtocol::parseNameValuePair(tokens[i], name, value))
+            return std::nullopt;
+        // Require plain decimal digits with no sign, space, or trailing text.
+        std::size_t end = 0;
+        const auto [length, state] = NumUtil::parseStrToUint64(value, end);
+        if (value.empty() || value[0] < '0' || value[0] > '9'
+            || state != NumUtil::StrToState::Complete || length > rest.size())
+            return std::nullopt;
+        const std::string_view bytes = rest.substr(0, length);
+        rest.remove_prefix(length);
+        if (name == "id")
+        {
+            if (hasId)
+                return std::nullopt;
+            hasId = true;
+            frame.id = bytes;
+            continue;
+        }
+        const auto* const type = std::find_if(std::begin(PYTHON_COMPUTE_PART_TYPES),
+                                              std::end(PYTHON_COMPUTE_PART_TYPES),
+                                              [&name](const auto& it) { return it.first == name; });
+        if (type == std::end(PYTHON_COMPUTE_PART_TYPES) || findPythonComputePart(frame.parts, name))
+            return std::nullopt;
+        frame.parts.push_back({ type->first, type->second, bytes });
+    }
+    if (!rest.empty() || frame.id.empty() || frame.id.size() > MAX_PYTHON_COMPUTE_ID_BYTES
+        || !isStrictUtf8(frame.id))
+        return std::nullopt;
+    return frame;
+}
+
+// Build the JSON meta part containing id and timeout_ms.
+std::string pythonComputeMeta(const std::string& id, int timeoutSec)
+{
+    Poco::JSON::Object::Ptr meta = new Poco::JSON::Object();
+    meta->set("id", id);
+    meta->set("timeout_ms", static_cast<Poco::Int64>(timeoutSec) * 1000);
+    return JsonUtil::jsonToString(meta);
+}
+
+struct PythonComputeMultipart
+{
+    std::string body;
+    std::string contentType;
+};
+
+// Build the multipart POST body from parts in order, reserving exact size to avoid spare
+// capacity in queued requests.
+PythonComputeMultipart buildPythonComputeMultipart(const std::vector<PythonComputePart>& parts)
+{
+    constexpr std::string_view dispositionStart = "Content-Disposition: form-data; name=\"";
+    constexpr std::string_view typeStart = "\"\r\nContent-Type: ";
+    const std::string boundary = "----CoolFormBoundary" + Util::rng::getHexString(16);
+    // Sum part sizes (CRLF + "--" + boundary + headers + body) plus the closing boundary.
+    std::size_t size = boundary.size() + 8;
+    for (const PythonComputePart& part : parts)
+        size += 2 + 2 + boundary.size() + 2 + dispositionStart.size() + part.name.size()
+                + typeStart.size() + part.contentType.size() + 4 + part.bytes.size();
+    std::string body;
+    body.reserve(size - 2); // first part has no leading CRLF
+    for (const PythonComputePart& part : parts)
+    {
+        if (!body.empty())
+            body += "\r\n";
+        body.append("--").append(boundary).append("\r\n");
+        body.append(dispositionStart).append(part.name).append(typeStart);
+        body.append(part.contentType).append("\r\n\r\n").append(part.bytes);
+    }
+    body.append("\r\n--").append(boundary).append("--\r\n");
+    return { std::move(body), "multipart/form-data; boundary=" + boundary };
+}
 } // namespace
 
 void DocumentBroker::replyPythonComputeError(const std::string& id, const std::string& error)
 try
 {
-    // coolwsd's own errors are transient for the AddIn: it retries after its retry window.
+    // Mark coolwsd errors transient for AddIn retry after its retry window.
     Poco::JSON::Object::Ptr obj = new Poco::JSON::Object();
     if (!id.empty())
         obj->set("id", id);
     obj->set("status", "error");
     obj->set("error", error);
     obj->set("transient", true);
-    std::ostringstream oss;
-    obj->stringify(oss);
-    sendTextFrameToKit("pythoncomputeresult: " + oss.str());
+    sendTextFrameToKit("pythoncomputeresult: " + JsonUtil::jsonToString(obj));
 }
 catch (const std::exception& ex)
 {
@@ -7320,24 +7427,27 @@ void DocumentBroker::handlePythonComputeRequest(const std::shared_ptr<Message>& 
     std::string requestId;
     try
     {
-        std::string json(Util::trimmed(payload->jsonString()));
-        Poco::JSON::Object::Ptr reqObj;
-        if (json.empty() || !JsonUtil::parseJSON(json, reqObj) || !reqObj)
+        auto frame = parsePythonComputeFrame(*payload);
+        if (!frame)
         {
-            LOG_WRN("Python compute: invalid request bytes=" << json.size());
+            LOG_WRN("Python compute: invalid request bytes=" << payload->size());
             return; // no id: nothing to reply to
         }
-        JsonUtil::findJSONValue(reqObj, "id", requestId);
-        if (requestId.empty())
-        {
-            LOG_WRN("Python compute: request without id");
-            return;
-        }
+        requestId = frame->id;
 
         if (_stop)
         {
             // Teardown has cancelled everything; the AddIn goes away with the kit.
             LOG_DBG("Python compute: broker stopping; dropped id=[" << requestId << ']');
+            return;
+        }
+
+        // Drop repeated ids without a reply: replying would finish the request the AddIn awaits.
+        const auto itInFlight = _pythonComputeInFlight.find(requestId);
+        if ((itInFlight != _pythonComputeInFlight.end() && !itInFlight->second.expired())
+            || _pythonComputeQueuedIds.contains(requestId))
+        {
+            LOG_WRN("Python compute: id in flight or queued; dropped id=[" << requestId << ']');
             return;
         }
 
@@ -7348,21 +7458,38 @@ void DocumentBroker::handlePythonComputeRequest(const std::shared_ptr<Message>& 
             return;
         }
 
-        if (json.size() > static_cast<std::size_t>(pythonComputeMaxPayload()))
+        // Count code and data bytes only, matching bridge.cxx.
+        std::size_t bytes = 0;
+        for (const PythonComputePart& part : frame->parts)
+            bytes += part.bytes.size();
+        if (bytes > static_cast<std::size_t>(pythonComputeMaxPayload()))
         {
-            LOG_WRN("Python compute: request too large id=[" << requestId << "] bytes=" << json.size());
+            LOG_WRN("Python compute: request too large id=[" << requestId << "] bytes=" << bytes);
             replyPythonComputeError(requestId, "too_large");
             return;
         }
 
-        if (_pythonComputeInFlight.size() < MAX_PYTHON_COMPUTE_IN_FLIGHT)
+        const PythonComputePart* code = findPythonComputePart(frame->parts, "code");
+        if (!code || code->bytes.empty())
         {
-            startPythonCompute(requestId, std::move(json)); // keep requestId for the catch
+            LOG_WRN("Python compute: request without a non-empty code part id=[" << requestId
+                                                                                 << ']');
+            replyPythonComputeError(requestId, "Python compute request has no code");
             return;
         }
 
-        LOG_DBG("Python compute: queued id=[" << requestId << "] queue=" << _pythonComputeQueue.size() + 1);
-        _pythonComputeQueue.push_back(PythonComputeQueued{ requestId, std::move(json) });
+        // Read timeout once for both the meta part and the HTTP session wait.
+        const int timeoutSec = pythonComputeTimeoutSec();
+        const std::string meta = pythonComputeMeta(requestId, timeoutSec);
+        frame->parts.insert(frame->parts.begin(),
+                            PythonComputePart{ "meta", PYTHON_COMPUTE_META_TYPE, meta });
+        PythonComputeMultipart multipart = buildPythonComputeMultipart(frame->parts);
+        LOG_DBG("Python compute: accepted id=[" << requestId << "] queue="
+                                                << _pythonComputeQueue.size() + 1);
+        _pythonComputeQueuedIds.insert(requestId);
+        _pythonComputeQueue.push_back(PythonComputeQueued{
+            requestId, std::move(multipart.body), std::move(multipart.contentType), timeoutSec });
+        drainPythonComputeQueue();
     }
     catch (const std::exception& ex)
     {
@@ -7372,7 +7499,8 @@ void DocumentBroker::handlePythonComputeRequest(const std::shared_ptr<Message>& 
     }
 }
 
-void DocumentBroker::startPythonCompute(std::string id, std::string json)
+void DocumentBroker::startPythonCompute(std::string id, std::string multipartBody,
+                                        std::string contentType, int timeoutSec)
 {
     ASSERT_CORRECT_THREAD();
     if (_stop)
@@ -7398,42 +7526,44 @@ void DocumentBroker::startPythonCompute(std::string id, std::string json)
             return;
         }
 
-        int timeoutSec = ConfigUtil::getConfigValue<int>("security.python_compute.timeout_secs",
-                                                         DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS);
-        if (timeoutSec <= 0)
-            timeoutSec = DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS;
-
         std::shared_ptr<http::Session> httpSession = http::Session::create(url);
         if (!httpSession)
         {
             replyPythonComputeError(id, "Failed to create HTTP session");
             return;
         }
-        httpSession->setTimeout(std::chrono::seconds(timeoutSec));
+        const std::int64_t httpTimeoutSec
+            = static_cast<std::int64_t>(timeoutSec) + PYTHON_COMPUTE_HTTP_TIMEOUT_SLACK_SECS;
+        httpSession->setTimeout(std::chrono::seconds(httpTimeoutSec));
 
         // Handlers hold only a weak broker: an in-flight POST never keeps the broker alive.
+        // Lock the broker only in a poll callback: handlers may run off-thread, including on
+        // the DNS thread after poll teardown.
         const std::weak_ptr<DocumentBroker> weakBroker = shared_from_this();
-        // The slot posts the release to the broker poll and locks the broker only there,
-        // so whichever thread drops the last Session reference never owns the broker.
-        const std::weak_ptr<SocketPoll> weakPoll = getPoll();
-        auto slot = std::make_shared<PythonComputeSlot>([weakPoll, weakBroker, id]() {
+        const std::weak_ptr<SocketPoll> weakPoll = _poll;
+        auto onBroker = [weakBroker, weakPoll](auto fn) {
             if (auto poll = weakPoll.lock())
-                poll->addCallback([weakBroker, id]() {
+                poll->addCallback([weakBroker, fn = std::move(fn)]() {
                     if (auto broker = weakBroker.lock())
-                        broker->finishPythonCompute(id);
+                        fn(*broker);
                 });
-        });
-        auto reply = [weakBroker](const std::string& body) {
-            if (auto broker = weakBroker.lock())
-                broker->sendTextFrameToKit("pythoncomputeresult: " + body);
         };
-        auto replyError = [weakBroker, id](const std::string& error) {
-            if (auto broker = weakBroker.lock())
-                broker->replyPythonComputeError(id, error);
+        auto finish = [onBroker, id](const std::shared_ptr<http::Session>& session) {
+            onBroker([id, weakSession = std::weak_ptr<http::Session>(session)](
+                         DocumentBroker& broker) { broker.finishPythonCompute(id, weakSession); });
+        };
+        auto reply = [onBroker](std::string body) {
+            onBroker([body = std::move(body)](DocumentBroker& broker) {
+                broker.sendTextFrameToKit("pythoncomputeresult: " + body);
+            });
+        };
+        auto replyError = [onBroker, id](const std::string& error) {
+            onBroker([id, error](DocumentBroker& broker)
+                     { broker.replyPythonComputeError(id, error); });
         };
 
         httpSession->setFinishedHandler(
-            [id, slot, reply, replyError](const std::shared_ptr<http::Session>& session) {
+            [id, finish, reply, replyError](const std::shared_ptr<http::Session>& session) {
                 try
                 {
                     const std::shared_ptr<const http::Response> response = session->response();
@@ -7477,22 +7607,28 @@ void DocumentBroker::startPythonCompute(std::string id, std::string json)
                         {
                             // Always stamp the request id; never trust the service's.
                             obj->set("id", id);
-                            std::ostringstream oss;
-                            obj->stringify(oss);
-                            reply(oss.str());
+                            reply(JsonUtil::jsonToString(obj));
                         }
                     }
                 }
                 catch (const std::exception& ex)
                 {
                     LOG_ERR_S("Python compute: result handling failed id=[" << id << "]: " << ex.what());
-                    replyError("Python compute result handling failed");
+                    try
+                    {
+                        replyError("Python compute result handling failed");
+                    }
+                    catch (const std::exception& replyEx)
+                    {
+                        LOG_ERR_S("Python compute: error reply failed id=["
+                                  << id << "]: " << replyEx.what());
+                    }
                 }
-                slot->release();
+                finish(session);
             });
 
         httpSession->setConnectFailHandler(
-            [id, slot, replyError](const std::shared_ptr<http::Session>&) {
+            [id, finish, replyError](const std::shared_ptr<http::Session>& session) {
                 LOG_WRN_S("Python compute: network error id=[" << id << ']');
                 try
                 {
@@ -7502,30 +7638,32 @@ void DocumentBroker::startPythonCompute(std::string id, std::string json)
                 {
                     LOG_ERR_S("Python compute: error reply failed id=[" << id << "]: " << ex.what());
                 }
-                slot->release();
+                finish(session);
             });
 
         http::Request httpRequest(uri.getPathAndQuery());
         httpRequest.setVerb(http::Request::VERB_POST);
-        httpRequest.set("Content-Type", "application/json");
         // Send Bearer only when a key is set.
         const std::string apiKey =
             ConfigUtil::getConfigValue<std::string>("security.python_compute.api_key", "");
         if (!apiKey.empty())
             httpRequest.set("Authorization", "Bearer " + apiKey);
-        httpRequest.setBody(std::move(json), "application/json");
+        httpRequest.setBody(std::move(multipartBody), std::move(contentType));
 
         LOG_INF("Python compute: POST id=[" << id << "] timeoutSec=" << timeoutSec
+                                            << " httpTimeoutSec=" << httpTimeoutSec
                                             << " auth=" << (apiKey.empty() ? "no" : "yes")
                                             << " inFlight=" << _pythonComputeInFlight.size() + 1
                                             << " to " << Anonymizer::anonymizeUrl(url));
         _pythonComputeInFlight[id] = httpSession;
         // Single attempt: formula execution is not idempotent.
-        // On failure asyncRequest() has already run the connect-fail handler above:
-        // it replied the error to the kit and released the slot.
         if (!httpSession->asyncRequest(httpRequest, _poll))
         {
+            // asyncRequest fails only without a poll, leaving connect-fail unable to post.
+            // Free the slot and reply here while the caller's drain continues.
             LOG_WRN("Python compute: asyncRequest failed id=[" << id << ']');
+            _pythonComputeInFlight.erase(id);
+            replyPythonComputeError(id, "Network error reaching Python compute service");
             return;
         }
         httpSession->response()->setBodySizeLimit(pythonComputeMaxPayload());
@@ -7538,16 +7676,45 @@ void DocumentBroker::startPythonCompute(std::string id, std::string json)
     }
 }
 
-void DocumentBroker::finishPythonCompute(const std::string& id)
+std::size_t DocumentBroker::pythonComputeInFlight()
 {
     ASSERT_CORRECT_THREAD();
-    _pythonComputeInFlight.erase(id);
-    while (_pythonComputeInFlight.size() < MAX_PYTHON_COMPUTE_IN_FLIGHT
+    for (auto it = _pythonComputeInFlight.begin(); it != _pythonComputeInFlight.end();)
+    {
+        if (!it->second.expired())
+        {
+            ++it;
+            continue;
+        }
+        LOG_INF("Python compute: session gone, slot freed id=[" << it->first << ']');
+        it = _pythonComputeInFlight.erase(it);
+    }
+    return _pythonComputeInFlight.size();
+}
+
+void DocumentBroker::finishPythonCompute(const std::string& id,
+                                         const std::weak_ptr<http::Session>& session)
+{
+    ASSERT_CORRECT_THREAD();
+    // Keep the slot if a newer session reused id after the old session expired.
+    const auto it = _pythonComputeInFlight.find(id);
+    if (it != _pythonComputeInFlight.end() && !it->second.owner_before(session)
+        && !session.owner_before(it->second))
+        _pythonComputeInFlight.erase(it);
+    drainPythonComputeQueue();
+}
+
+void DocumentBroker::drainPythonComputeQueue()
+{
+    ASSERT_CORRECT_THREAD();
+    while (pythonComputeInFlight() < MAX_PYTHON_COMPUTE_IN_FLIGHT
            && !_pythonComputeQueue.empty() && !_stop)
     {
         PythonComputeQueued next = std::move(_pythonComputeQueue.front());
         _pythonComputeQueue.pop_front();
-        startPythonCompute(std::move(next.id), std::move(next.json));
+        _pythonComputeQueuedIds.erase(next.id);
+        startPythonCompute(std::move(next.id), std::move(next.body), std::move(next.contentType),
+                           next.timeoutSec);
     }
 }
 
@@ -7559,7 +7726,8 @@ void DocumentBroker::shutdownPythonCompute()
     LOG_INF("Python compute: cancelling " << _pythonComputeInFlight.size() << " in flight, "
                                           << _pythonComputeQueue.size() << " queued");
     _pythonComputeQueue.clear();
-    // Move out first: asyncShutdown may run handlers that call finishPythonCompute.
+    _pythonComputeQueuedIds.clear();
+    // Move out first: asyncShutdown may run handlers that post finishPythonCompute.
     auto inFlight = std::move(_pythonComputeInFlight);
     _pythonComputeInFlight.clear();
     for (auto& [id, weakSession] : inFlight)
@@ -8357,6 +8525,12 @@ bool DocumentBroker::handleInput(const std::shared_ptr<Message>& message)
         {
             clearCaches();
         }
+#if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
+        else if (message->firstTokenMatches("pythoncompute:"))
+        {
+            handlePythonComputeRequest(message);
+        }
+#endif
         else if (message->firstTokenMatches("userconfigchanged:"))
         {
 #if !MOBILEAPP
@@ -9453,15 +9627,6 @@ bool DocumentBroker::forwardToClient(const std::shared_ptr<Message>& payload)
                 return session->handleKitToClientMessage(payload);
             }
 
-#if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
-            // =PY() requests belong to the document: the view the kit picked may have
-            // closed while the frame was in transit.
-            if (payload->firstTokenMatches("pythoncompute:"))
-            {
-                handlePythonComputeRequest(payload);
-                return true;
-            }
-#endif
             // The result of a save still counts when the session that asked for it is gone. The
             // last save result is not handled then, so no session gets it.
             if (payload->firstTokenMatches("unocommandresult:") &&

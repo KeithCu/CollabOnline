@@ -333,8 +333,8 @@
         <enable desc="Enable remote Python compute service for Calc =PY() formulas." type="bool" default="false">false</enable>
         <url desc="URL of the remote Python compute service." type="string" default="http://localhost:8000/v1/execute">http://localhost:8000/v1/execute</url>
         <api_key desc="Optional shared secret sent as Authorization: Bearer …. Empty = no auth header (local/dev)." type="string" default=""></api_key>
-        <timeout_secs desc="HTTP timeout for compute POSTs (seconds). No automatic retries: formula execution is not idempotent." type="int" default="60">60</timeout_secs>
-        <max_payload_bytes desc="Largest =PY() request or result, in bytes. 0 or less means the default." type="int" default="16777216">16777216</max_payload_bytes>
+        <timeout_secs desc="Script timeout for compute POSTs (seconds); coolwsd waits a few seconds longer so the service answers first. No automatic retries: formula execution is not idempotent." type="int" default="60">60</timeout_secs>
+        <max_payload_bytes desc="Largest =PY() request and result, in bytes. 0 or less means the default." type="int" default="16777216">16777216</max_payload_bytes>
       </python_compute>
     </security>
 

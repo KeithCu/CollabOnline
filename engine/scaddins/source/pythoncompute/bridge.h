@@ -38,26 +38,38 @@ extern "C" {
  */
 typedef void (*pythoncompute_wakeup_fn)(void);
 
+/** One request split into parts. Pointers stay valid during the callback only.
+ *  Layout is checked in bridge.cxx and mirrored by ComputeRequest in Online's
+ *  kit/PythonComputeEmitter.cpp. Update all three on any field change. */
+struct pythoncompute_request
+{
+    const char* id; /**< ASCII, non-empty */
+    int32_t idLen;
+    const char* code; /**< raw UTF-8, not null-terminated */
+    int32_t codeLen;
+    const char* data; /**< JSON, or null when no data argument was passed */
+    int32_t dataLen;
+};
+
 /**
  * Delivers one queued request to the service.
  * Called WITHOUT SolarMutex held (from pythoncompute_take_requests).
  * @return 1 if the request was handed over, 0 if it could not be delivered now;
  *         on 0 this and every later request of the batch are queued again.
  */
-typedef int (*pythoncompute_request_fn)(void* userdata, const char* jsonUtf8, int32_t len);
+typedef int (*pythoncompute_request_fn)(void* userdata,
+                                        const struct pythoncompute_request* request);
 
 /** Installed by the kit once; may be called again with the same or a new function. */
 SAL_DLLPUBLIC_EXPORT void pythoncompute_set_wakeup(pythoncompute_wakeup_fn fn);
 
-/** Largest request accepted, in bytes (security.python_compute.max_payload_bytes). */
+/** Set the max accepted request size in code plus data bytes
+ *  (security.python_compute.max_payload_bytes). */
 SAL_DLLPUBLIC_EXPORT void pythoncompute_set_max_payload_bytes(int64_t nBytes);
 
 /**
- * Moves queued requests out under SolarMutex, releases it, and passes each one to fn.
- * Only as many as fit the hand-off budget (16 x max_payload_bytes of requests the kit
- * holds without a result; at least one) are passed; the rest wait for results.
- * Requests that fn does not accept are queued again, in order.
- * @return the number of requests delivered.
+ * Take queued requests under SolarMutex, release it, and pass each to fn up to the hand-off
+ * budget (at least one). Requeue rejected requests in order and return the delivered count.
  */
 SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_request_fn fn, void* userdata);
 

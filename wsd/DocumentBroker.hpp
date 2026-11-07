@@ -52,6 +52,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2572,14 +2573,23 @@ private:
     struct PythonComputeQueued
     {
         std::string id;
-        std::string json;
+        std::string body;
+        std::string contentType;
+        int timeoutSec;
     };
     std::unordered_map<std::string, std::weak_ptr<http::Session>> _pythonComputeInFlight;
     std::deque<PythonComputeQueued> _pythonComputeQueue;
+    std::unordered_set<std::string> _pythonComputeQueuedIds; ///< ids in _pythonComputeQueue
 
 #if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
-    void startPythonCompute(std::string id, std::string json);
-    void finishPythonCompute(const std::string& id);
+    void startPythonCompute(std::string id, std::string multipartBody, std::string contentType,
+                            int timeoutSec);
+    /// Count requests in flight, pruning entries whose expired session no longer holds a slot.
+    std::size_t pythonComputeInFlight();
+    /// Free the slot of \p id if \p session still owns it, then drain the queue.
+    void finishPythonCompute(const std::string& id, const std::weak_ptr<http::Session>& session);
+    /// Start queued requests, oldest first, while a slot is free.
+    void drainPythonComputeQueue();
     void replyPythonComputeError(const std::string& id, const std::string& error);
     /// Cancels every request; called when teardown starts.
     void shutdownPythonCompute();

@@ -15,20 +15,47 @@
 
 #if PYTHON_COMPUTE_ENABLED
 
-#include "ChildSession.hpp"
 #include "Kit.hpp"
 
 #include <common/ConfigUtil.hpp>
 #include <common/Log.hpp>
 
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <dlfcn.h>
 #include <memory>
+#include <string>
 
 namespace
 {
+// Same layout as pythoncompute_request in bridge.h.
+struct ComputeRequest
+{
+    const char* id;
+    std::int32_t idLen;
+    const char* code;
+    std::int32_t codeLen;
+    const char* data; // JSON, or null when no data argument was passed
+    std::int32_t dataLen;
+};
+
+static_assert(sizeof(ComputeRequest) == 6 * sizeof(const char*),
+              "ComputeRequest must match pythoncompute_request in bridge.h");
+static_assert(offsetof(ComputeRequest, id) == 0, "ComputeRequest::id must match bridge.h");
+static_assert(offsetof(ComputeRequest, idLen) == 1 * sizeof(const char*),
+              "ComputeRequest::idLen must match bridge.h");
+static_assert(offsetof(ComputeRequest, code) == 2 * sizeof(const char*),
+              "ComputeRequest::code must match bridge.h");
+static_assert(offsetof(ComputeRequest, codeLen) == 3 * sizeof(const char*),
+              "ComputeRequest::codeLen must match bridge.h");
+static_assert(offsetof(ComputeRequest, data) == 4 * sizeof(const char*),
+              "ComputeRequest::data must match bridge.h");
+static_assert(offsetof(ComputeRequest, dataLen) == 5 * sizeof(const char*),
+              "ComputeRequest::dataLen must match bridge.h");
+
 using WakeupFn = void (*)();
-using RequestFn = int (*)(void* userdata, const char* jsonUtf8, std::int32_t len);
+using RequestFn = int (*)(void* userdata, const ComputeRequest* request);
 using SetWakeupFn = void (*)(WakeupFn);
 using SetMaxPayloadFn = void (*)(std::int64_t);
 using TakeRequestsFn = int (*)(RequestFn, void*);
@@ -102,28 +129,35 @@ void wakeup()
         poll->addCallback([] { drainMainDocument(); });
 }
 
-struct SendTarget
+// Build the binary frame: "pythoncompute: id=<n> code=<n>[ data=<n>]\n", followed by the id,
+// code, and data bytes in that order.
+std::string buildFrame(const ComputeRequest& request)
 {
-    ChildSession* session = nullptr;
-    bool failed = false;
-};
+    std::string frame = "pythoncompute: id=" + std::to_string(request.idLen)
+                        + " code=" + std::to_string(request.codeLen);
+    if (request.data)
+        frame += " data=" + std::to_string(request.dataLen);
+    frame += '\n';
+    frame.reserve(frame.size() + static_cast<std::size_t>(request.idLen)
+                  + static_cast<std::size_t>(request.codeLen)
+                  + (request.data ? static_cast<std::size_t>(request.dataLen) : 0));
+    frame.append(request.id, static_cast<std::size_t>(request.idLen));
+    frame.append(request.code, static_cast<std::size_t>(request.codeLen));
+    if (request.data)
+        frame.append(request.data, static_cast<std::size_t>(request.dataLen));
+    return frame;
+}
 
 /// Called by pythoncompute_take_requests without SolarMutex.
-int sendRequest(void* userdata, const char* jsonUtf8, std::int32_t len)
+int sendRequest(void* userdata, const ComputeRequest* request)
 {
-    auto* target = static_cast<SendTarget*>(userdata);
-    if (!target || !target->session || !jsonUtf8 || len <= 0)
+    auto* doc = static_cast<Document*>(userdata);
+    if (!doc || !request)
         return 0;
-    target->failed = true; // cleared on success
-    ChildSession* session = target->session;
+    assert(request->idLen >= 0 && request->codeLen >= 0 && request->dataLen >= 0);
     try
     {
-        std::string frame("pythoncompute: ");
-        frame.append(jsonUtf8, static_cast<std::size_t>(len));
-        if (!session->sendTextFrame(frame))
-            return 0;
-        target->failed = false;
-        return 1;
+        return doc->sendFrame(buildFrame(*request), WSOpCode::Binary) ? 1 : 0;
     }
     catch (const std::exception& ex)
     {
@@ -154,21 +188,15 @@ void drain(Document& doc)
     assertKitThread();
     if (doc.isLoadOngoing())
         return; // drained again right after onLoad
+    // Skip background save processes: they forward text only and must not duplicate parent ids.
+    if (doc.isBackgroundSaveProcess())
+        return;
     ensureWakeup();
+    // Send document-level frames. On failure, remaining items stay queued for the next drain.
     if (!gTakeRequests)
         return;
-    // Requests are document-level: any live view can carry them. If one view fails
-    // (it is closing), the rest of the batch is requeued and the next view is tried.
-    for (const std::shared_ptr<ChildSession>& session : doc.findLivePythonComputeSessions())
-    {
-        SendTarget target{ session.get(), false };
-        const int sent = gTakeRequests(&sendRequest, &target);
-        LOG_DBG("pythoncompute: drained " << sent << " request(s) via session "
-                                          << session->getId());
-        if (!target.failed)
-            return;
-    }
-    // No view accepted them: they stay queued, drained on the next session add or load.
+    const int sent = gTakeRequests(&sendRequest, &doc);
+    LOG_DBG("pythoncompute: drained " << sent << " request(s)");
 }
 
 void completeFromJson(const std::string& json)

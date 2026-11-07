@@ -8,7 +8,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  *
- * Bridges coolkit ChildSession ↔ LibreOffice scaddins pythoncompute library
+ * Bridges the coolkit document ↔ LibreOffice scaddins pythoncompute library
  * (libpythoncomputelo.so): finds its C API once Calc has loaded it.
  */
 
@@ -39,7 +39,8 @@ namespace pythoncompute
 /// the wakeup and payload cap once found. Cheap to call again.
 void ensureWakeup();
 
-/// Send queued requests through a live session of doc. No-op while a load is ongoing.
+/// Send queued requests to coolwsd as document-level frames. No-op during load or in a
+/// background save process.
 void drain(Document& doc);
 
 /// Finish the AddIn request for a document-level pythoncomputeresult: body. Unknown or late

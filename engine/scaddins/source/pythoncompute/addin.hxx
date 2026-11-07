@@ -16,6 +16,7 @@
 #include <com/sun/star/sheet/XAddIn.hpp>
 #include <com/sun/star/sheet/XCompatibilityNames.hpp>
 #include <com/sun/star/sheet/XVolatileResult.hpp>
+#include <com/sun/star/table/CellAddress.hpp>
 #include <org/collaboraoffice/sheet/addin/XPythonComputeFunctions.hpp>
 #include <cppuhelper/implbase.hxx>
 
@@ -31,9 +32,10 @@ public:
     virtual ~ScaPythonComputeAddIn() override;
 
     // XPythonComputeFunctions
-    virtual cpo::uno::Any getPy(const OUString& aCode,
+    virtual cpo::uno::Any getPy(const css::table::CellAddress& rCallerCell, const OUString& aCode,
                                 const cpo::uno::Sequence<cpo::uno::Any>& aData) override;
-    virtual cpo::uno::Any getPython(const OUString& aCode,
+    virtual cpo::uno::Any getPython(const css::table::CellAddress& rCallerCell,
+                                    const OUString& aCode,
                                     const cpo::uno::Sequence<cpo::uno::Any>& aData) override;
 
     // XServiceName / XServiceInfo

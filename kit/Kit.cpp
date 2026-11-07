@@ -1602,18 +1602,6 @@ bool Document::onLoad(const std::string& sessionId,
     return false;
 }
 
-std::vector<std::shared_ptr<ChildSession>> Document::findLivePythonComputeSessions() const
-{
-    std::vector<std::shared_ptr<ChildSession>> sessions;
-    for (const auto& [id, session] : _sessions)
-    {
-        if (session && session->getViewId() >= 0 && !session->isCloseFrame()
-            && !session->isDisconnected())
-            sessions.push_back(session);
-    }
-    return sessions;
-}
-
 bool Document::destroyKeptView()
 {
     if (_keptViewId == -1 || !_loKitDocument)

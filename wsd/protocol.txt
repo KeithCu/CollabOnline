@@ -2805,6 +2805,22 @@ clipboardcontent: file=<file>
     <binary selection content>
     ...
 
+pythoncompute: id=<n> code=<n>[ data=<n>]
+<id><code>[<data>]
+
+    A =PY() request from the Calc add-in, sent as one binary frame by a kit built
+    with --enable-python-compute. After the first newline come the id, the code
+    (raw UTF-8 source) and, with a second =PY() argument, the data (JSON), each
+    exactly as many bytes as its length says, in that order. The id is 1 to 256
+    bytes of valid UTF-8 (the add-in sends ASCII); a frame whose id is empty,
+    longer, or not UTF-8 is malformed. The server POSTs the parts unchanged to
+    the compute service as multipart/form-data after a meta part it builds from
+    the id and security.python_compute.timeout_secs. It answers a disabled
+    feature, a request over max_payload_bytes, or a missing or empty code part
+    with its own pythoncomputeresult: error. A malformed frame, an id already
+    queued or in flight, or a request while the document is stopping is dropped
+    without a reply.
+
 traceevent:
 forcedtraceevent:
 
@@ -2885,6 +2901,21 @@ remotedocevent tag=<t> source=<encoded persistent link> event=<event> [part=<p>]
     * 'error': the subscription failed; <kind> names the reason, among them
       'notfound' for a persistent link no remote link is bound to and
       'notoken' for a source the view holds no token for
+
+pythoncomputeresult: <json>
+
+    The answer to one pythoncompute: frame; a document-level message with no
+    session prefix. When the compute service answered 200 with JSON, <json> is
+    that object re-serialised with the request "id" stamped over whatever the
+    service sent, so it carries "status" and "result" or "error" as the service
+    wrote them. Otherwise, for a request it answers itself (for example feature
+    disabled, request over max_payload_bytes or without code, an empty or
+    disallowed url, timeout, network error, non-200 or non-JSON reply), the
+    server sends
+
+        { "id": <id>, "status": "error", "error": <text>, "transient": true }
+
+    where "transient": true marks the error as the server's, not the script's.
 
 child-<sessionId> executescript <callId> <startLine> <argumentsLength> <source>
 <arguments><script>

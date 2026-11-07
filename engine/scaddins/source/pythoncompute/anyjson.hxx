@@ -28,13 +28,10 @@ namespace co::pythoncompute
 /** Cell formula error for ScUnoAddInCall::SetResult: void → #N/A; else CreateDoubleError. */
 SAL_DLLPUBLIC_EXPORT cpo::uno::Any makeFormulaErrorAny(FormulaError e);
 
-/** Flatten 1×N / N×1 grids to 1D like Classic normalize_python_data_shape. */
-SAL_DLLPUBLIC_EXPORT OUString anyToJsonFragment(const cpo::uno::Any& aValue);
-
-/** Build body: {"id","code","mode", optional "data"}. */
-SAL_DLLPUBLIC_EXPORT std::string
-buildExecuteRequestJson(const OUString& sRequestId, const OUString& sCode,
-                        const cpo::uno::Sequence<cpo::uno::Any>& aData);
+/** Serialize aData as JSON: one value directly, or several as an array. Empty means no data
+ *  argument, which differs from a null argument. Flattens 1×N and N×1 ranges to 1D to match
+ *  Classic normalize_python_data_shape. */
+SAL_DLLPUBLIC_EXPORT std::string buildDataJson(const cpo::uno::Sequence<cpo::uno::Any>& aData);
 
 /** How a service result envelope was classified. Every kind sets rOut to a cell value. */
 enum class ResultKind

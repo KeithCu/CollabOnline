@@ -13,12 +13,22 @@
 
 #include <WopiTestServer.hpp>
 #include <common/JsonUtil.hpp>
+#include <common/Message.hpp>
+#include <common/Unit.hpp>
 #include <common/Util.hpp>
 #include <lokassert.hpp>
 #include <net/HttpRequest.hpp>
 #include <wsd/COOLWSD.hpp>
+#include <wsd/ClientSession.hpp>
+#include <wsd/DocumentBroker.hpp>
 
+#include <Poco/Dynamic/Var.h>
+#include <Poco/JSON/Array.h>
+#include <Poco/JSON/Object.h>
+#include <Poco/JSON/Parser.h>
 #include <Poco/Net/HTTPRequest.h>
+#include <Poco/Net/MessageHeader.h>
+#include <Poco/Net/NameValueCollection.h>
 #include <Poco/StreamCopier.h>
 #include <Poco/URI.h>
 #include <Poco/Util/Application.h>
@@ -26,8 +36,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -36,6 +48,129 @@
 #include <vector>
 
 #if defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE
+
+namespace
+{
+struct MultipartExecuteParts
+{
+    std::string meta;
+    std::string code;
+    std::string data;
+    std::string metaType; // Content-Type of each part
+    std::string codeType;
+    std::string dataType;
+    std::string order; // part names in body order, comma-separated
+    bool hasData = false;
+    bool transferEncoding = false; // any part has Content-Transfer-Encoding
+};
+
+std::optional<std::string> extractMultipartBoundary(const std::string& contentType)
+{
+    std::string mediaType;
+    Poco::Net::NameValueCollection params;
+    Poco::Net::MessageHeader::splitParameters(contentType, mediaType, params);
+    if (Util::toLower(mediaType).compare(0, 10, "multipart/") != 0)
+        return std::nullopt;
+    if (!params.has("boundary"))
+        return std::nullopt;
+    const std::string boundary = params.get("boundary");
+    if (boundary.empty())
+        return std::nullopt;
+    return boundary;
+}
+
+std::optional<std::string> nameFromContentDisposition(const std::string& disposition)
+{
+    std::string label;
+    Poco::Net::NameValueCollection params;
+    Poco::Net::MessageHeader::splitParameters(disposition, label, params);
+    if (label != "form-data" || !params.has("name"))
+        return std::nullopt;
+    const std::string n = params.get("name");
+    if (n.empty())
+        return std::nullopt;
+    return n;
+}
+
+// Parse an execute body with the production http::MultipartDataParser.
+std::optional<MultipartExecuteParts> parseMultipartExecute(const std::string& contentType,
+                                                           std::string_view body)
+{
+    MultipartExecuteParts out;
+
+    auto boundaryOpt = extractMultipartBoundary(contentType);
+    if (!boundaryOpt)
+        return std::nullopt;
+
+    // readPart skips any preamble, whereas CoolWSD sends none.
+    if (!body.starts_with("--" + *boundaryOpt + "\r\n"))
+        return std::nullopt;
+
+    http::MultipartDataParser parser(*boundaryOpt);
+    std::string_view remaining(body);
+    bool seenMeta = false;
+    bool seenCode = false;
+
+    // readPart consumes through the byte before the next boundary.
+    while (!parser.isLast())
+    {
+        http::Header partHeader;
+        std::string_view partBody;
+        const int64_t consumed = parser.readPart(remaining, partHeader, partBody);
+        if (consumed <= 0)
+            return std::nullopt;
+
+        const std::string disp = partHeader.get("Content-Disposition");
+        if (disp.empty())
+            return std::nullopt;
+        const auto nameOpt = nameFromContentDisposition(disp);
+        if (!nameOpt || nameOpt->empty())
+            return std::nullopt;
+        const std::string& name = *nameOpt;
+        std::string payload(partBody.data(), partBody.size());
+        std::string partType = partHeader.getContentType();
+        out.transferEncoding = out.transferEncoding || partHeader.has("Content-Transfer-Encoding");
+        if (!out.order.empty())
+            out.order += ',';
+        out.order += name;
+
+        if (name == "meta")
+        {
+            if (seenMeta)
+                return std::nullopt;
+            seenMeta = true;
+            out.meta = std::move(payload);
+            out.metaType = std::move(partType);
+        }
+        else if (name == "code")
+        {
+            if (seenCode)
+                return std::nullopt;
+            seenCode = true;
+            out.code = std::move(payload);
+            out.codeType = std::move(partType);
+        }
+        else if (name == "data")
+        {
+            if (out.hasData)
+                return std::nullopt;
+            out.hasData = true;
+            out.data = std::move(payload);
+            out.dataType = std::move(partType);
+        }
+        else
+            return std::nullopt;
+
+        remaining = remaining.substr(static_cast<std::size_t>(consumed));
+    }
+
+    // The close delimiter must end the body after the last part.
+    if (remaining != "\r\n--" + *boundaryOpt + "--\r\n" || !seenMeta || !seenCode)
+        return std::nullopt;
+
+    return out;
+}
+} // namespace
 
 /// End to end: =PY() cells -> AddIn -> kit -> wsd -> mock service -> cell values, read back
 /// with gettextselection. One instance per scenario.
@@ -46,13 +181,17 @@ public:
     {
         Load, ///< a saved =PY() cell is computed on load
         Disabled, ///< off in coolwsd.xml, kit forked with it on: wsd refuses, no POST, #VALUE!
-        TooLarge, ///< request over max_payload_bytes: no POST, #VALUE!
+        TooLarge, ///< code and data at max_payload_bytes POST, one byte more is #VALUE!
         CloseMidFlight, ///< the doc closes while POSTs are open: the broker goes promptly
         QueueFifo, ///< past 8 in flight requests wait, unrefused, and are sent in order
         ResponseTooLarge, ///< replies over max_payload_bytes, with and without Content-Length
         ViewClosed, ///< the view that sent the request closes; the result still lands
-        ServiceErrors, ///< a service that never answers, answers 500, 503s or non-JSON
+        ServiceErrors, ///< timeout, slow reply inside slack, 500, 503, and non-JSON
         Refused, ///< nothing listens at the service URL
+        Multipart, ///< multipart/form-data part order, Content-Types, and data part
+        KitFrame, ///< malformed frames dropped, codeless or oversized ones refused,
+                  ///< in-flight duplicate dropped
+        QueuedDuplicate, ///< repeated id waiting in the queue is dropped
     };
 
 private:
@@ -67,18 +206,22 @@ private:
         Done
     };
 
-    /// HTTP timeout for the service; a broker kept alive by its POST would live this long.
+    /// Script timeout in meta. The HTTP session waits this plus slack.
     static constexpr int kTimeoutSecs = 10;
     /// CloseMidFlight passes when the broker is destroyed well inside kTimeoutSecs.
     static constexpr std::chrono::seconds kPromptTeardown{ 5 };
-    /// TooLarge: below any request. (The kit reads its own coolwsd.xml, so here wsd refuses.)
-    static constexpr int kSmallPayloadCap = 16;
-    /// ResponseTooLarge: far above its ~60-byte requests (checked per POST); replies pad
-    /// past it.
+    /// TooLarge cap: matches A1 code plus data, above a reply and below a multipart body.
+    /// Kits keep the first scenario's cap, letting wsd refuse A2 in a full run (AddIn standalone).
+    static constexpr int kSmallPayloadCap = 32;
+    /// ResponseTooLarge cap: well above its requests, while padded replies exceed it.
     static constexpr int kSmallReplyCap = 4096;
     static constexpr int kDefaultPayloadCap = 16 * 1024 * 1024; ///< matches coolwsd.xml
     static constexpr std::size_t kInFlight = 8; ///< wsd's MAX_PYTHON_COMPUTE_IN_FLIGHT
     static constexpr std::size_t kQueueTotal = kInFlight + 4; ///< QueueFifo: 4 wait
+    static constexpr std::size_t kMaxIdBytes = 256; ///< wsd's MAX_PYTHON_COMPUTE_ID_BYTES
+    /// ServiceErrors: delay before answering the slow POST. Past the script timeout
+    /// but inside wsd's slack, letting the service's answer reach the kit.
+    static constexpr std::chrono::seconds kSlowAnswer{ 2 };
 
     const Scenario _scenario;
     std::atomic<Phase> _phase{ Phase::Load };
@@ -90,6 +233,8 @@ private:
     std::atomic<bool> _querying{ false };
     std::atomic<bool> _viewGone{ false };
     int _readView = 0;
+    std::mutex _sessionMutex;
+    std::weak_ptr<ClientSession> _session; ///< first view's session
 
     // The service side. Sockets are only touched on websrv_poll, where requests arrive.
     std::vector<std::pair<std::shared_ptr<StreamSocket>, std::string>> _held; ///< with code
@@ -98,12 +243,109 @@ private:
     std::atomic<std::size_t> _postCount{ 0 };
     std::atomic<std::size_t> _answered{ 0 };
     int _lastQueued = 0; ///< QueueFifo: the last waiting request POSTed
+    /// ServiceErrors: slow POST is held. Set on the web poll and answered from the main thread.
+    std::atomic<bool> _slowHeld{ false };
+    std::optional<std::chrono::steady_clock::time_point> _slowSeen; ///< main thread only
+    bool _queuedReleased = false; ///< QueuedDuplicate, main thread: queued POST answered
     /// ServiceErrors: the error texts the kit got as transient errors. Static: the kit's socket
     /// keeps the instance that was running when it connected, so another may see the frame.
+    /// Also guards InjectedErrors and InjectedReplies.
     static inline std::mutex TransientErrorsMutex;
     static inline std::set<std::string> TransientErrors;
+    static inline std::map<std::string, std::string> InjectedErrors; ///< id -> error
     static constexpr std::string_view k500Body = R"({"status":"ok","result":5})";
+    // Multipart: B1:B4 cell inputs (fraction, exponent, quoted/escaped non-ASCII text, empty).
+    static inline const std::vector<std::string> kGridCells{ "0.1", "1.5e+30", "a\"b\\c\xC3\xA9",
+                                                             "=\"\"" };
     static constexpr std::string_view k503Text = "Service \"down\": \\ caf\xC3\xA9\n";
+
+    // Expected POST parts and mock result for Multipart and KitFrame.
+    // Empty data means no data part unless hasGridData is set. Empty id means a py- id.
+    struct PostCase
+    {
+        std::string_view code;
+        std::string_view data; // exact expected bytes, or empty if none
+        int result;
+        std::string id;
+        bool hasGridData = false; // data is B1:B4, compared as parsed JSON values
+    };
+    static inline const PostCase kMultipartCases[]{
+        // Code containing wsd's boundary prefix should still parse: the random suffix keeps the
+        // boundary unique.
+        { "result=1#------CoolFormBoundary", "", 1, "" },
+        // B1:B4 grid data, compared as parsed JSON values.
+        { "result=data", "", 5, "", true },
+        // Quotes, backslashes, non-ASCII, and newlines should arrive unescaped.
+        { "result=2 # q\"b\\c\xC3\xA9\n#", "", 2, "" },
+    };
+    static inline const std::string kInjectedId = "x\"\\\x01y";
+    // KitFrame frames expected to POST: an id with a quote, backslash, and control byte,
+    // and data null.
+    static inline const PostCase kKitFrameCases[]{
+        { "result=injected", "", 6, kInjectedId },
+        { "result=nulldata", "null", 8, "x-nulldata" },
+    };
+    // KitFrame: the only injected ids that should get a transient error. Malformed frames
+    // are dropped silently. A max-length id is accepted and fails for missing code.
+    static inline const std::string kRefused[]{
+        "x-nocode",
+        "x-emptycode",
+        std::string(kMaxIdBytes, 'i'),
+        "x-toolarge",
+    };
+    // QueuedDuplicate: id queued behind 8 in-flight requests and sent twice.
+    static inline const std::string kQueuedId = "x-queued";
+    struct InjectedReplyCount
+    {
+        std::size_t ok = 0;
+        std::size_t error = 0;
+    };
+    // KitFrame and QueuedDuplicate: kit replies per injected id, counted by status.
+    static inline std::map<std::string, InjectedReplyCount> InjectedReplies;
+
+    // Get reply counts received by the kit for injected request id.
+    static InjectedReplyCount injectedReplies(const std::string& id)
+    {
+        std::lock_guard<std::mutex> lock(TransientErrorsMutex);
+        const auto it = InjectedReplies.find(id);
+        return it == InjectedReplies.end() ? InjectedReplyCount() : it->second;
+    }
+
+    // List ids in kRefused still missing an error reply, space-prefixed, or empty if none.
+    static std::string missingRefusals()
+    {
+        std::lock_guard<std::mutex> lock(TransientErrorsMutex);
+        std::string missing;
+        for (const std::string& id : kRefused)
+            if (InjectedErrors.count(id) == 0)
+                missing.append(1, ' ').append(id);
+        return missing;
+    }
+
+    // Build a kit frame with raw id and optional code and data parts.
+    static std::string kitFrame(const std::string& id, const std::optional<std::string>& code,
+                                const std::optional<std::string>& data = std::nullopt)
+    {
+        std::string frame = "pythoncompute: id=" + std::to_string(id.size());
+        if (code)
+            frame += " code=" + std::to_string(code->size());
+        if (data)
+            frame += " data=" + std::to_string(data->size());
+        return frame + '\n' + id + code.value_or("") + data.value_or("");
+    }
+
+    // Find the expected POST case for code in the active scenario, or return nullptr.
+    const PostCase* findPostCase(std::string_view code) const
+    {
+        const auto find = [code](const auto& cases) -> const PostCase*
+        {
+            for (const PostCase& c : cases)
+                if (c.code == code)
+                    return &c;
+            return nullptr;
+        };
+        return _scenario == Scenario::KitFrame ? find(kKitFrameCases) : find(kMultipartCases);
+    }
 
     static const char* name(Scenario e)
     {
@@ -118,28 +360,48 @@ private:
             case Scenario::ViewClosed: return "UnitPythonComputeViewClosed";
             case Scenario::ServiceErrors: return "UnitPythonComputeServiceErrors";
             case Scenario::Refused: return "UnitPythonComputeRefused";
+            case Scenario::Multipart: return "UnitPythonComputeMultipart";
+            case Scenario::KitFrame: return "UnitPythonComputeKitFrame";
+            case Scenario::QueuedDuplicate: return "UnitPythonComputeQueuedDuplicate";
         }
         return "UnitPythonCompute";
     }
 
     bool enabled() const { return _scenario != Scenario::Disabled; }
 
+    // Get the script timeout sent in meta. ServiceErrors uses 1 s to time out quickly.
+    int timeoutSecs() const { return _scenario == Scenario::ServiceErrors ? 1 : kTimeoutSecs; }
+
     static std::string cellName(std::size_t row) { return "A" + std::to_string(row); }
+
+    // Build a single-string UNO command argument JSON object.
+    static std::string stringArgument(const std::string& name, const std::string& value)
+    {
+        Poco::JSON::Object::Ptr argument = new Poco::JSON::Object();
+        argument->set("type", "string");
+        argument->set("value", value);
+        Poco::JSON::Object::Ptr arguments = new Poco::JSON::Object();
+        arguments->set(name, argument);
+        return JsonUtil::jsonToString(arguments);
+    }
 
     void goToCell(int view, const std::string& cell)
     {
-        sendCommand(view, R"(uno .uno:GoToCell {"ToPoint":{"type":"string","value":")" + cell
-                              + "\"}}");
+        sendCommand(view, "uno .uno:GoToCell " + stringArgument("ToPoint", cell));
+    }
+
+    // Type text into cell.
+    void typeCell(int view, const std::string& cell, const std::string& text)
+    {
+        goToCell(view, cell);
+        sendCommand(view, "uno .uno:EnterString " + stringArgument("StringName", text));
     }
 
     /// Types =PY("code") into \p cell, which then reads back as \p expected.
     void enterPy(int view, const std::string& cell, const std::string& code,
                  const std::string& expected)
     {
-        goToCell(view, cell);
-        sendCommand(view, "uno .uno:EnterString "
-                          "{\"StringName\":{\"type\":\"string\",\"value\":\"=PY(\\\""
-                              + code + "\\\")\"}}");
+        typeCell(view, cell, "=PY(\"" + code + "\")");
         _expect.emplace_back(cell, expected);
     }
 
@@ -147,15 +409,142 @@ private:
     /// F9 interprets all of them now. Unchanged cells hit the AddIn's cache, so no new requests.
     void recalc(int view) { sendCommand(view, "uno .uno:Calculate"); }
 
+    // Type =PY("code"; args) into cell with formula text args.
+    void enterPyWithArgs(int view, const std::string& cell, const std::string& code,
+                         const std::string& args, const std::string& expected)
+    {
+        typeCell(view, cell, "=PY(\"" + code + "\";" + args + ")");
+        _expect.emplace_back(cell, expected);
+    }
+
+    // Deliver frames to the broker in order inside one broker callback.
+    void injectFrames(std::vector<std::string> frames)
+    {
+        std::shared_ptr<ClientSession> session;
+        {
+            std::lock_guard<std::mutex> lock(_sessionMutex);
+            session = _session.lock();
+        }
+        LOK_ASSERT_MESSAGE("no session to reach the broker through", session);
+        const std::shared_ptr<DocumentBroker> docBroker = session->getDocumentBroker();
+        LOK_ASSERT_MESSAGE("the session has no document broker", docBroker);
+        {
+            // Clear injected replies recorded by earlier scenarios.
+            std::lock_guard<std::mutex> lock(TransientErrorsMutex);
+            InjectedErrors.clear();
+            InjectedReplies.clear();
+        }
+        docBroker->addCallback(
+            [weakBroker = std::weak_ptr<DocumentBroker>(docBroker), frames = std::move(frames)]()
+            {
+                const std::shared_ptr<DocumentBroker> broker = weakBroker.lock();
+                if (!broker)
+                    return;
+                for (const std::string& frame : frames)
+                    broker->handlePythonComputeRequest(
+                        std::make_shared<Message>(frame, Message::Dir::Out));
+            });
+    }
+
+    // Inject malformed, refused, valid, and duplicate frames for KitFrame.
+    void injectKitRequests()
+    {
+        const std::string id = "x-malformed";
+        const std::string code = "result=malformed";
+        const std::string sizes = "pythoncompute: id=" + std::to_string(id.size())
+                                  + " code=" + std::to_string(code.size());
+        const std::string parts = '\n' + id + code;
+        // Build a meta part, which only wsd should construct.
+        Poco::JSON::Object::Ptr metaObj = new Poco::JSON::Object();
+        metaObj->set("id", "x-meta");
+        metaObj->set("timeout_ms", 1000);
+        const std::string meta = JsonUtil::jsonToString(metaObj);
+        injectFrames({
+            // Malformed frames should be dropped: bad or mismatched lengths, unknown or repeated
+            // parts, missing newline, missing/empty/oversized/non-UTF-8 id, and a client meta part.
+            sizes + " data=1" + parts, sizes + parts + "x",
+            "pythoncompute: id=" + std::to_string(id.size()) + " code=x" + parts,
+            sizes + "x" + parts,
+            "pythoncompute: id=" + std::to_string(id.size())
+                + " code=+" + std::to_string(code.size()) + parts,
+            sizes + " other=1" + parts + "x", sizes + " code=1" + parts + "x",
+            sizes + " id=1" + parts + "x", sizes,
+            "pythoncompute: code=" + std::to_string(code.size()) + '\n' + code,
+            kitFrame("", code), kitFrame(std::string(kMaxIdBytes + 1, 'i'), code),
+            kitFrame("x-\xFF", code),
+            "pythoncompute: id=" + std::to_string(id.size()) + " meta="
+                + std::to_string(meta.size()) + " code=" + std::to_string(code.size()) + '\n' + id
+                + meta + code,
+            // Refused with transient errors: missing or empty code (including at max id length)
+            // and payload one byte over the cap.
+            kitFrame("x-nocode", std::nullopt), kitFrame("x-emptycode", ""),
+            kitFrame(std::string(kMaxIdBytes, 'i'), std::nullopt),
+            kitFrame("x-toolarge", std::string(kDefaultPayloadCap, 'x'), "1"),
+            // Valid frames should POST byte for byte.
+            kitFrame(kInjectedId, "result=injected"),
+            // A duplicate id already in flight should be dropped silently.
+            kitFrame(kInjectedId, "result=duplicate"),
+            kitFrame("x-nulldata", "result=nulldata", "null") });
+    }
+
+    // Fill 8 slots, queue a 9th request, and send its id a second time.
+    void injectQueuedDuplicate()
+    {
+        std::vector<std::string> frames;
+        for (std::size_t i = 1; i <= kInFlight; ++i)
+            frames.push_back(
+                kitFrame("x-slot-" + std::to_string(i), "result=" + std::to_string(i)));
+        // One callback handles all frames while the 8 slots stay full, queuing the 9th
+        // before its duplicate arrives.
+        frames.push_back(kitFrame(kQueuedId, "result=9"));
+        frames.push_back(kitFrame(kQueuedId, "result=10"));
+        injectFrames(std::move(frames));
+    }
+
     void finish(const std::string& reason)
     {
         _phase = Phase::Done;
         passTest(reason);
     }
 
+    // Report pending KitFrame expectations on timeout, falling back to the default timeout.
+    void timeout() override
+    {
+        if (_scenario == Scenario::KitFrame && _phase == Phase::Check
+            && _checked == _expect.size())
+        {
+            const std::string missing = missingRefusals();
+            std::string okReplies;
+            for (const PostCase& postCase : kKitFrameCases)
+                okReplies.append(1, ' ')
+                    .append(postCase.id)
+                    .append(1, '=')
+                    .append(std::to_string(injectedReplies(postCase.id).ok));
+            failTest("injected frames: " + std::to_string(_answered.load()) + " of "
+                     + std::to_string(expectedPosts()) + " POSTs answered, refusals missing:"
+                     + (missing.empty() ? " none" : missing) + ", ok replies:" + okReplies);
+            return;
+        }
+        WopiTestServer::timeout();
+    }
+
     void answer(const std::shared_ptr<StreamSocket>& socket, const std::string& code)
     {
         ++_answered;
+        if (_scenario == Scenario::Multipart || _scenario == Scenario::KitFrame)
+        {
+            const PostCase* postCase = findPostCase(code);
+            LOK_ASSERT_MESSAGE("unexpected code [" + code + ']', postCase);
+            // Send a bogus id to verify wsd stamps the real request id over it.
+            Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
+            body->set("id", "not-the-request");
+            body->set("status", "ok");
+            body->set("result", postCase->result);
+            http::Response response(http::StatusCode::OK);
+            response.setBody(JsonUtil::jsonToString(body), "application/json; charset=utf-8");
+            socket->sendAndShutdown(response);
+            return;
+        }
         if (code == "http500")
         {
             // A valid result body: only the status check keeps it out of the cell.
@@ -183,6 +572,17 @@ private:
             response.setBody(code == "http503text" ? std::string(k503Text)
                                                    : std::string("\xED\xA0\x80 down"),
                              "text/plain");
+            socket->sendAndShutdown(response);
+            return;
+        }
+        if (code == "slow")
+        {
+            // Return a non-200 JSON error body whose "error" string should reach the kit.
+            Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
+            body->set("status", "error");
+            body->set("error", "slow");
+            http::Response response(http::StatusCode::ServiceUnavailable);
+            response.setBody(JsonUtil::jsonToString(body), "application/json");
             socket->sendAndShutdown(response);
             return;
         }
@@ -233,6 +633,33 @@ private:
         return true;
     }
 
+    // Release the held slow POST kSlowAnswer after it is first seen held (main thread).
+    void answerSlowWhenDue()
+    {
+        if (!_slowHeld)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!_slowSeen)
+        {
+            _slowSeen = now;
+            return;
+        }
+        if (now - *_slowSeen < kSlowAnswer)
+            return;
+        _slowHeld = false;
+        COOLWSD::getWebServerPoll()->addCallback(
+            [this]()
+            {
+                for (auto it = _held.begin(); it != _held.end(); ++it)
+                    if (it->second == "slow")
+                    {
+                        answer(it->first, it->second);
+                        _held.erase(it);
+                        return;
+                    }
+            });
+    }
+
     void answerTooLarge(const std::shared_ptr<StreamSocket>& socket, const std::string& code)
     {
         const std::string body
@@ -255,14 +682,17 @@ private:
         switch (_scenario)
         {
             case Scenario::Disabled:
-            case Scenario::TooLarge:
             case Scenario::Refused: return 0;
             case Scenario::Load:
+            case Scenario::TooLarge:
             case Scenario::ViewClosed: return 1;
             case Scenario::ResponseTooLarge: return 2;
-            case Scenario::ServiceErrors: return 6;
+            case Scenario::ServiceErrors: return 7;
             case Scenario::QueueFifo: return kQueueTotal;
             case Scenario::CloseMidFlight: return kInFlight;
+            case Scenario::Multipart: return std::size(kMultipartCases);
+            case Scenario::KitFrame: return std::size(kKitFrameCases);
+            case Scenario::QueuedDuplicate: return kInFlight + 1;
         }
         return 0;
     }
@@ -279,9 +709,7 @@ public:
     {
         WopiTestServer::configure(config);
         config.setBool("security.python_compute.enable", enabled());
-        // ServiceErrors: the never-answering service times out quickly.
-        config.setInt("security.python_compute.timeout_secs",
-                      _scenario == Scenario::ServiceErrors ? 1 : kTimeoutSecs);
+        config.setInt("security.python_compute.timeout_secs", timeoutSecs());
         // The configuration is shared by every instance in this binary, so set every
         // scenario-specific key each time; otherwise one instance's value leaks into the next.
         int cap = kDefaultPayloadCap;
@@ -295,9 +723,13 @@ public:
     bool handleHttpRequest(const Poco::Net::HTTPRequest& request, std::istream& message,
                            const std::shared_ptr<StreamSocket>& socket) override
     {
-        const Poco::URI uri(request.getURI());
-        if (uri.getPath() != "/v1/execute")
+        const Poco::URI reqUri(request.getURI());
+        if (reqUri.getPath() != "/v1/execute")
             return WopiTestServer::handleHttpRequest(request, message, socket);
+
+        // Ignore requests arriving from wsd after the test has already passed.
+        if (UnitBase::get().isFinished())
+            return false;
 
         LOK_ASSERT_MESSAGE("no POST may reach the service in this scenario",
                            expectedPosts() > 0);
@@ -308,16 +740,86 @@ public:
 
         std::ostringstream bodyStream;
         Poco::StreamCopier::copyStream(message, bodyStream);
-        Poco::JSON::Object::Ptr requestObject;
-        LOK_ASSERT(JsonUtil::parseJSON(bodyStream.str(), requestObject));
-        LOK_ASSERT(requestObject);
+        const std::string rawBody = bodyStream.str();
+
+        const std::string& contentType = request.getContentType();
+        LOK_ASSERT_MESSAGE("python compute POST must be multipart/form-data",
+                           contentType.find("multipart/form-data") != std::string::npos);
+        LOK_ASSERT_MESSAGE("boundary=", contentType.find("boundary=") != std::string::npos);
+        const auto parts = parseMultipartExecute(contentType, rawBody);
+        LOK_ASSERT_MESSAGE("multipart parse", parts);
+        auto boundaryOpt = extractMultipartBoundary(contentType);
+        LOK_ASSERT(boundaryOpt);
+        const std::string marker = "--" + *boundaryOpt;
+        LOK_ASSERT_MESSAGE("boundary marker not inside meta part",
+                           parts->meta.find(marker) == std::string::npos);
+        LOK_ASSERT_MESSAGE("boundary marker not inside code part",
+                           parts->code.find(marker) == std::string::npos);
+        if (parts->hasData)
+            LOK_ASSERT_MESSAGE("boundary marker not inside data part",
+                               parts->data.find(marker) == std::string::npos);
+        Poco::JSON::Object::Ptr metaObj;
+        LOK_ASSERT(JsonUtil::parseJSON(parts->meta, metaObj) && metaObj);
         std::string requestId;
-        std::string code;
-        LOK_ASSERT(JsonUtil::findJSONValue(requestObject, "id", requestId));
-        LOK_ASSERT(JsonUtil::findJSONValue(requestObject, "code", code));
+        LOK_ASSERT(JsonUtil::findJSONValue(metaObj, "id", requestId));
+        // Meta should contain only the request id and the configured script timeout.
+        LOK_ASSERT_EQUAL(static_cast<std::size_t>(2), metaObj->size());
+        Poco::Int64 timeoutMs = 0;
+        LOK_ASSERT(JsonUtil::findJSONValue(metaObj, "timeout_ms", timeoutMs));
+        LOK_ASSERT_EQUAL(static_cast<Poco::Int64>(timeoutSecs()) * 1000, timeoutMs);
+        const std::string& code = parts->code;
+
+        if (_scenario == Scenario::Multipart)
+        {
+            // Each part should have its expected Content-Type and no transfer encoding.
+            LOK_ASSERT_EQUAL_STR("application/json", parts->metaType);
+            LOK_ASSERT_EQUAL_STR("text/plain; charset=utf-8", parts->codeType);
+            if (parts->hasData)
+                LOK_ASSERT_EQUAL_STR("application/json", parts->dataType);
+            LOK_ASSERT_MESSAGE("no Content-Transfer-Encoding in form-data parts",
+                               !parts->transferEncoding);
+            LOK_ASSERT_EQUAL_STR(parts->hasData ? "meta,code,data" : "meta,code", parts->order);
+        }
+        if (_scenario == Scenario::Multipart || _scenario == Scenario::KitFrame)
+        {
+            // Match each POST by code because HTTP requests may finish out of order.
+            const PostCase* postCase = findPostCase(code);
+            LOK_ASSERT_MESSAGE("unexpected code [" + code + ']', postCase);
+            if (postCase->id.empty())
+                LOK_ASSERT_MESSAGE("meta id", requestId.starts_with("py-"));
+            else
+                LOK_ASSERT_EQUAL_STR(postCase->id, requestId);
+            if (postCase->hasGridData)
+            {
+                LOK_ASSERT(parts->hasData);
+                Poco::JSON::Parser parser;
+                const Poco::Dynamic::Var parsed = parser.parse(parts->data);
+                LOK_ASSERT_MESSAGE("B1:B4 data is a JSON array",
+                                   parsed.type() == typeid(Poco::JSON::Array::Ptr));
+                const auto arr = parsed.extract<Poco::JSON::Array::Ptr>();
+                LOK_ASSERT(arr);
+                LOK_ASSERT_EQUAL(static_cast<std::size_t>(4), arr->size());
+                LOK_ASSERT_MESSAGE("B1 numeric", JsonUtil::get(arr, 0).isNumeric());
+                LOK_ASSERT_EQUAL(0.1, JsonUtil::getElement<double>(arr, 0));
+                LOK_ASSERT_MESSAGE("B2 numeric", JsonUtil::get(arr, 1).isNumeric());
+                LOK_ASSERT_EQUAL(1.5e+30, JsonUtil::getElement<double>(arr, 1));
+                LOK_ASSERT_MESSAGE("B3 string", JsonUtil::get(arr, 2).isString());
+                LOK_ASSERT_EQUAL_STR("a\"b\\c\xC3\xA9",
+                                     JsonUtil::getElement<std::string>(arr, 2));
+                LOK_ASSERT_MESSAGE("B4 string", JsonUtil::get(arr, 3).isString());
+                LOK_ASSERT_EQUAL_STR("", JsonUtil::getElement<std::string>(arr, 3));
+            }
+            else
+            {
+                LOK_ASSERT_EQUAL(!postCase->data.empty(), parts->hasData);
+                LOK_ASSERT_EQUAL_STR(std::string(postCase->data), parts->data);
+            }
+        }
+        if (_scenario == Scenario::QueuedDuplicate)
+            LOK_ASSERT_MESSAGE("a queued id sent again is never POSTed", code != "result=10");
         if (_scenario == Scenario::ResponseTooLarge)
             LOK_ASSERT_MESSAGE("the request must fit the reply cap",
-                               bodyStream.str().size() < static_cast<std::size_t>(kSmallReplyCap));
+                               rawBody.size() < static_cast<std::size_t>(kSmallReplyCap));
 
         switch (_scenario)
         {
@@ -348,9 +850,23 @@ public:
                 break;
             case Scenario::ServiceErrors:
                 if (code == "hang")
-                    _held.emplace_back(socket, code); // wsd times out after 1 s
+                    _held.emplace_back(socket, code); // wsd waits 1 s plus 5 s slack
+                else if (code == "slow")
+                {
+                    _held.emplace_back(socket, code); // released after kSlowAnswer
+                    _slowHeld = true;
+                }
                 else
                     answer(socket, code);
+                break;
+            case Scenario::QueuedDuplicate:
+                // Hold all 8 slots, release one to start the queued 9th, keep the 9th held,
+                // and release the other 7.
+                _held.emplace_back(socket, code);
+                if (_postCount == kInFlight)
+                    releaseHeld(1);
+                else if (_postCount == kInFlight + 1)
+                    releaseHeld(kInFlight - 1);
                 break;
             default:
                 answer(socket, code);
@@ -371,10 +887,31 @@ public:
                 enterPy(0, "A1", "result=1", "#VALUE!");
                 break;
             case Scenario::TooLarge:
-                enterPy(0, "A1", "result=1", "#VALUE!");
+                // 8 bytes of code plus 24 of quoted data match the 32-byte cap exactly.
+                enterPyWithArgs(0, "A1", "result=1", '"' + std::string(22, 'x') + '"', "1");
+                // One extra byte of data exceeds the cap and should be refused without a POST.
+                enterPyWithArgs(0, "A2", "result=2", '"' + std::string(23, 'x') + '"', "#VALUE!");
+                recalc(0);
                 break;
             case Scenario::Refused:
                 enterPy(0, "A1", "result=1", "#VALUE!");
+                break;
+            case Scenario::Multipart:
+                // A1 and A3 send code only. A2 also sends range data.
+                enterPy(0, "A1", "result=1#------CoolFormBoundary", "1");
+                for (std::size_t i = 0; i < kGridCells.size(); ++i)
+                    typeCell(0, "B" + std::to_string(i + 1), kGridCells[i]);
+                enterPyWithArgs(0, "A2", "result=data", "B1:B4", "5");
+                // Formula text: =PY("result=2 # q""b\cé"&CHAR(10)&"#").
+                enterPy(0, "A3", "result=2 # q\"\"b\\c\xC3\xA9\"&CHAR(10)&\"#", "2");
+                recalc(0);
+                break;
+            case Scenario::KitFrame:
+                // Inject frames directly into the broker without entering cells.
+                injectKitRequests();
+                break;
+            case Scenario::QueuedDuplicate:
+                injectQueuedDuplicate();
                 break;
             case Scenario::CloseMidFlight:
                 // Fill the 8 slots; the 9th waits.
@@ -400,6 +937,7 @@ public:
                 enterPy(0, "A4", "http503deep", "#VALUE!");
                 enterPy(0, "A5", "http503text", "#VALUE!");
                 enterPy(0, "A6", "http503badutf8", "#VALUE!");
+                enterPy(0, "A7", "slow", "#VALUE!");
                 recalc(0);
                 break;
             case Scenario::ViewClosed:
@@ -415,8 +953,7 @@ public:
     {
         if (_scenario != Scenario::ViewClosed || message.find("views=2") == std::string::npos)
             return false;
-        // Any live view carries the request; view 0 closes while the POST is held and
-        // view 1 reads the result.
+        // Requests belong to the document. View 0 closes while held and view 1 reads the result.
         enterPy(0, "A1", "result=7", "7");
         recalc(0);
         _readView = 1;
@@ -430,12 +967,24 @@ public:
         if (data.starts_with(resultPrefix))
         {
             Poco::JSON::Object::Ptr obj;
-            if (JsonUtil::parseJSON(data.substr(resultPrefix.size()), obj) && obj
-                && obj->optValue<std::string>("status", "") == "error"
-                && obj->optValue<bool>("transient", false) && !obj->has("detail"))
+            if (!JsonUtil::parseJSON(data.substr(resultPrefix.size()), obj) || !obj)
+                return false;
+            const std::string id = obj->optValue<std::string>("id", "");
+            const bool injected = !id.starts_with("py-");
+            const std::string status = obj->optValue<std::string>("status", "");
+            std::lock_guard<std::mutex> lock(TransientErrorsMutex);
+            if (injected)
             {
-                std::lock_guard<std::mutex> lock(TransientErrorsMutex);
-                TransientErrors.insert(obj->optValue<std::string>("error", ""));
+                InjectedReplyCount& count = InjectedReplies[id];
+                ++(status == "ok" ? count.ok : count.error);
+            }
+            if (status == "error" && obj->optValue<bool>("transient", false)
+                && !obj->has("detail"))
+            {
+                const std::string error = obj->optValue<std::string>("error", "");
+                TransientErrors.insert(error);
+                if (injected)
+                    InjectedErrors.emplace(id, error);
             }
             return false;
         }
@@ -455,6 +1004,14 @@ public:
         }
         _querying = false;
         return false;
+    }
+
+    void onDocBrokerAddSession(const std::string&,
+                               const std::shared_ptr<ClientSession>& session) override
+    {
+        std::lock_guard<std::mutex> lock(_sessionMutex);
+        if (!_session.lock())
+            _session = session;
     }
 
     void onDocBrokerRemoveSession(const std::string&,
@@ -505,10 +1062,66 @@ public:
                 }
                 return;
             case Phase::Check:
+                if (_scenario == Scenario::ServiceErrors)
+                    answerSlowWhenDue();
                 if (_querying)
                     return;
                 if (_checked == _expect.size())
                 {
+                    if (_scenario == Scenario::KitFrame)
+                    {
+                        // Wait for broker processing, refusals, and POST replies.
+                        if (_answered < expectedPosts() || !missingRefusals().empty())
+                            return;
+                        for (const PostCase& postCase : kKitFrameCases)
+                            if (injectedReplies(postCase.id).ok == 0)
+                                return;
+                        // Each valid id should get one ok reply. Its in-flight duplicate gets none.
+                        for (const PostCase& postCase : kKitFrameCases)
+                        {
+                            const InjectedReplyCount count = injectedReplies(postCase.id);
+                            LOK_ASSERT_EQUAL_MESSAGE(postCase.id, static_cast<std::size_t>(1),
+                                                     count.ok);
+                            LOK_ASSERT_EQUAL_MESSAGE(postCase.id, static_cast<std::size_t>(0),
+                                                     count.error);
+                        }
+                        for (const std::string& id : kRefused)
+                        {
+                            const InjectedReplyCount count = injectedReplies(id);
+                            LOK_ASSERT_EQUAL_MESSAGE(id, static_cast<std::size_t>(1), count.error);
+                            LOK_ASSERT_EQUAL_MESSAGE(id, static_cast<std::size_t>(0), count.ok);
+                        }
+                        std::lock_guard<std::mutex> lock(TransientErrorsMutex);
+                        LOK_ASSERT_EQUAL(std::size(kRefused), InjectedErrors.size());
+                        for (const std::string& id : kRefused)
+                        {
+                            const auto it = InjectedErrors.find(id);
+                            LOK_ASSERT_MESSAGE(id, it != InjectedErrors.end());
+                            LOK_ASSERT_MESSAGE(id, !it->second.empty());
+                        }
+                    }
+                    if (_scenario == Scenario::QueuedDuplicate)
+                    {
+                        // Wait for all 8 slot replies before releasing the queued request,
+                        // giving queue drains a chance to expose any queued duplicate.
+                        if (!_queuedReleased)
+                        {
+                            for (std::size_t i = 1; i <= kInFlight; ++i)
+                                if (injectedReplies("x-slot-" + std::to_string(i)).ok == 0)
+                                    return;
+                            _queuedReleased = true;
+                            releaseHeld(1);
+                            return;
+                        }
+                        // Wait for the queued request's reply.
+                        if (_answered < expectedPosts() || injectedReplies(kQueuedId).ok == 0)
+                            return;
+                        // The dropped duplicate should receive no error reply. Any error reply
+                        // arrives before the POST finishes.
+                        const InjectedReplyCount count = injectedReplies(kQueuedId);
+                        LOK_ASSERT_EQUAL(static_cast<std::size_t>(1), count.ok);
+                        LOK_ASSERT_EQUAL(static_cast<std::size_t>(0), count.error);
+                    }
                     LOK_ASSERT_EQUAL(expectedPosts(), _postCount.load());
                     if (_scenario == Scenario::ServiceErrors)
                     {
@@ -519,6 +1132,9 @@ public:
                                std::string_view("Python compute HTTP 503") })
                             LOK_ASSERT_MESSAGE(std::string(error),
                                                TransientErrors.count(std::string(error)) == 1);
+                        // The slow reply arrives past the script timeout but inside wsd's slack,
+                        // delivering its error text instead of a request timeout.
+                        LOK_ASSERT_MESSAGE("slow", TransientErrors.count("slow") == 1);
                     }
                     finish(std::string(name(_scenario)) + ": cells as expected");
                     return;
@@ -550,7 +1166,7 @@ UnitBase** unit_create_wsd_multi(void)
 {
     using S = UnitPythonCompute::Scenario;
     // Load first: forkit keeps Load's config, and Disabled needs a kit forked with enable on.
-    return new UnitBase*[10]{ new UnitPythonCompute(S::Load),
+    return new UnitBase*[13]{ new UnitPythonCompute(S::Load),
                               new UnitPythonCompute(S::Disabled),
                               new UnitPythonCompute(S::TooLarge),
                               new UnitPythonCompute(S::CloseMidFlight),
@@ -559,6 +1175,9 @@ UnitBase** unit_create_wsd_multi(void)
                               new UnitPythonCompute(S::ViewClosed),
                               new UnitPythonCompute(S::ServiceErrors),
                               new UnitPythonCompute(S::Refused),
+                              new UnitPythonCompute(S::Multipart),
+                              new UnitPythonCompute(S::KitFrame),
+                              new UnitPythonCompute(S::QueuedDuplicate),
                               nullptr };
 }
 

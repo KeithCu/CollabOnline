@@ -17,6 +17,8 @@
 #include <com/sun/star/sheet/XAddIn.hpp>
 #include <com/sun/star/sheet/XResultListener.hpp>
 #include <com/sun/star/sheet/XVolatileResult.hpp>
+#include <com/sun/star/table/CellAddress.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultHardRecalc.hpp>
 #include <org/collaboraoffice/sheet/addin/XPythonComputeFunctions.hpp>
 #include <cpo/uno/Reference.hxx>
 #include <cpo/uno/TypeClass.hpp>
@@ -29,6 +31,7 @@
 #include <o3tl/safeint.hxx>
 #include <rtl/ref.hxx>
 #include <tools/json_writer.hxx>
+#include <vcl/scheduler.hxx>
 #include <vcl/svapp.hxx>
 
 #include <boost/property_tree/json_parser.hpp>
@@ -80,11 +83,20 @@ private:
     std::vector<cpo::uno::Any> m_aValues;
 };
 
-std::vector<std::string> g_aTaken;
+// Queued request captured by the test callback. Empty id means none.
+struct TakenRequest
+{
+    OUString id;
+    std::string code;
+    std::string data;
+    bool hasData = false;
+};
+
+std::vector<TakenRequest> g_aTaken;
 int g_nRefuseAfter = -1; // -1: accept all
 int g_nWakeups = 0;
 
-int testRequestCb(void* /*userdata*/, const char* jsonUtf8, int32_t len)
+int testRequestCb(void* /*userdata*/, const pythoncompute_request* pRequest)
 {
     // The kit's callback writes a socket: never under Solar. (An assert would be swallowed
     // by take_requests; refusing makes the caller's delivery count fail instead.)
@@ -92,21 +104,26 @@ int testRequestCb(void* /*userdata*/, const char* jsonUtf8, int32_t len)
         return 0;
     if (g_nRefuseAfter >= 0 && static_cast<int>(g_aTaken.size()) >= g_nRefuseAfter)
         return 0;
-    g_aTaken.emplace_back(jsonUtf8, static_cast<size_t>(len));
+    TakenRequest& rTaken = g_aTaken.emplace_back();
+    rTaken.id = OUString(pRequest->id, pRequest->idLen, RTL_TEXTENCODING_UTF8);
+    rTaken.code.assign(pRequest->code, pRequest->codeLen);
+    rTaken.hasData = pRequest->data != nullptr;
+    if (rTaken.hasData)
+        rTaken.data.assign(pRequest->data, pRequest->dataLen);
     return 1;
 }
 
 void testWakeup() { ++g_nWakeups; }
 
-/** Drains the AddIn outbox like the kit does and returns the last request (or ""). */
 using co::pythoncompute::ResultKind;
 
-std::string takeLastEmitJson()
+// Drain the outbox as the kit does and return the last request, if any.
+TakenRequest takeLastEmit()
 {
     g_aTaken.clear();
     SolarMutexReleaser aReleaser; // as in the kit
     pythoncompute_take_requests(testRequestCb, nullptr);
-    return g_aTaken.empty() ? std::string() : g_aTaken.back();
+    return g_aTaken.empty() ? TakenRequest() : g_aTaken.back();
 }
 
 int completeStr(const std::string& s)
@@ -114,10 +131,37 @@ int completeStr(const std::string& s)
     return pythoncompute_complete(s.data(), static_cast<int32_t>(s.size()));
 }
 
+// Build a raw JSON reply for sId with rest after the id, for malformed or deep replies.
 std::string reply(std::u16string_view sId, std::string_view rest)
 {
     return "{\"id\":\"" + std::string(OUStringToOString(sId, RTL_TEXTENCODING_UTF8)) + "\","
            + std::string(rest) + "}";
+}
+
+// Serialize a single Calc argument as request data JSON.
+OUString dataJson(const cpo::uno::Any& aValue)
+{
+    return OUString::fromUtf8(co::pythoncompute::buildDataJson({ aValue }));
+}
+
+// Build an ok reply for sId with numeric result fResult.
+std::string okReply(const OUString& sId, double fResult)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", sId);
+    aWriter.put("status", "ok");
+    aWriter.put("result", fResult);
+    return aWriter.finishAndGetAsStdString();
+}
+
+// Build an ok reply for sId with text result sResult.
+std::string okReply(const OUString& sId, const OUString& sResult)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", sId);
+    aWriter.put("status", "ok");
+    aWriter.put("result", sResult);
+    return aWriter.finishAndGetAsStdString();
 }
 
 // Build an error reply for sId with error text sError and an optional transient flag.
@@ -130,6 +174,26 @@ std::string errorReply(std::string_view sId, std::string_view sError, bool bTran
     if (bTransient)
         aWriter.put("transient", true);
     return aWriter.finishAndGetAsStdString();
+}
+
+// Complete request sId with numeric result fResult.
+int completeOk(const OUString& sId, double fResult) { return completeStr(okReply(sId, fResult)); }
+
+// Complete request sId with text result sResult.
+int completeOk(const OUString& sId, const OUString& sResult)
+{
+    return completeStr(okReply(sId, sResult));
+}
+
+// Complete request sId with a transient error reply.
+int completeTransient(const OUString& sId, const OUString& sError)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", sId);
+    aWriter.put("status", "error");
+    aWriter.put("error", sError);
+    aWriter.put("transient", true);
+    return completeStr(aWriter.finishAndGetAsStdString());
 }
 
 // Build an ok reply for request "1", letting fillResult populate its result array.
@@ -158,21 +222,14 @@ double gridNumber(const cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>>& r
     return f;
 }
 
-/** A top-level string field of a request, decoded by a real JSON parser. */
-OUString requestField(std::string_view json, const char* pKey)
-{
-    std::stringstream aStream{ std::string(json) };
-    boost::property_tree::ptree aTree;
-    boost::property_tree::read_json(aStream, aTree);
-    return OUString::fromUtf8(aTree.get<std::string>(pKey));
-}
+table::CellAddress cellA1() { return table::CellAddress(0, 0, 0); }
 
 /** The id of the one request the AddIn queued since the last take; fails if none. */
 OUString takeEmittedId()
 {
-    const std::string json = takeLastEmitJson();
-    CPPUNIT_ASSERT_MESSAGE("expected a queued request", !json.empty());
-    return requestField(json, "id");
+    const OUString sId = takeLastEmit().id;
+    CPPUNIT_ASSERT_MESSAGE("expected a queued request", !sId.isEmpty());
+    return sId;
 }
 
 class Test : public test::BootstrapFixture
@@ -207,7 +264,7 @@ void Test::setUp()
     pythoncompute_reset_for_tests();
     g_nRefuseAfter = -1;
     g_nWakeups = 0;
-    takeLastEmitJson();
+    takeLastEmit();
     auto xFactory(comphelper::getProcessServiceFactory());
     auto xInst
         = xFactory->createInstance(u"org.collaboraoffice.sheet.addin.PythonComputeFunctions"_ustr);
@@ -218,7 +275,7 @@ void Test::setUp()
 void Test::tearDown()
 {
     pythoncompute_reset_for_tests();
-    takeLastEmitJson();
+    takeLastEmit();
     mxAddIn.clear();
     mxPy.clear();
     setKitBrokers(false);
@@ -227,8 +284,17 @@ void Test::tearDown()
 
 CPPUNIT_TEST_FIXTURE(Test, test_emptyCodeThrows)
 {
-    CPPUNIT_ASSERT_THROW(mxPy->getPy(u""_ustr, {}), lang::IllegalArgumentException);
-    CPPUNIT_ASSERT_THROW(mxPy->getPython(u""_ustr, {}), lang::IllegalArgumentException);
+    try
+    {
+        mxPy->getPy(cellA1(), u""_ustr, {});
+        CPPUNIT_FAIL("expected IllegalArgumentException");
+    }
+    catch (const lang::IllegalArgumentException& rEx)
+    {
+        // Parameter 0 is the hidden caller cell. Code is parameter 1.
+        CPPUNIT_ASSERT_EQUAL(sal_Int16(1), rEx.ArgumentPosition);
+    }
+    CPPUNIT_ASSERT_THROW(mxPy->getPython(cellA1(), u""_ustr, {}), lang::IllegalArgumentException);
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_displayNames)
@@ -237,16 +303,23 @@ CPPUNIT_TEST_FIXTURE(Test, test_displayNames)
     CPPUNIT_ASSERT_EQUAL(u"getPython"_ustr, mxAddIn->getProgrammaticFuntionName(u"PYTHON"_ustr));
     CPPUNIT_ASSERT_EQUAL(u"PY"_ustr, mxAddIn->getDisplayFunctionName(u"getPy"_ustr));
     CPPUNIT_ASSERT_EQUAL(u"PYTHON"_ustr, mxAddIn->getDisplayFunctionName(u"getPython"_ustr));
+    // Parameter 0 is the hidden caller cell. Code is 1 and data is 2.
+    CPPUNIT_ASSERT(mxAddIn->getDisplayArgumentName(u"getPy"_ustr, 0).isEmpty());
+    CPPUNIT_ASSERT_EQUAL(u"code"_ustr, mxAddIn->getDisplayArgumentName(u"getPy"_ustr, 1));
+    CPPUNIT_ASSERT_EQUAL(u"data"_ustr, mxAddIn->getDisplayArgumentName(u"getPy"_ustr, 2));
+    CPPUNIT_ASSERT(mxAddIn->getArgumentDescription(u"getPy"_ustr, 0).isEmpty());
+    CPPUNIT_ASSERT(!mxAddIn->getArgumentDescription(u"getPy"_ustr, 1).isEmpty());
+    CPPUNIT_ASSERT(!mxAddIn->getArgumentDescription(u"getPy"_ustr, 2).isEmpty());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_getPyReturnsVolatile)
 {
-    cpo::uno::Any aRet = mxPy->getPy(u"result=1"_ustr, {});
+    cpo::uno::Any aRet = mxPy->getPy(cellA1(), u"result=1"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol;
     CPPUNIT_ASSERT(aRet >>= xVol);
     CPPUNIT_ASSERT(xVol.is());
 
-    cpo::uno::Any aRet2 = mxPy->getPython(u"result=1"_ustr, {});
+    cpo::uno::Any aRet2 = mxPy->getPython(cellA1(), u"result=1"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol2;
     CPPUNIT_ASSERT(aRet2 >>= xVol2);
     CPPUNIT_ASSERT(xVol2.is());
@@ -256,7 +329,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_noKitRequestStaysQueued)
 {
     // T7: before the kit installs a wakeup (on-load recalc) the request is queued, not
     // failed; the first drain after load sends it.
-    cpo::uno::Any aRet = mxPy->getPy(u"result=1"_ustr, {});
+    cpo::uno::Any aRet = mxPy->getPy(cellA1(), u"result=1"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol;
     CPPUNIT_ASSERT(aRet >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
@@ -268,18 +341,9 @@ CPPUNIT_TEST_FIXTURE(Test, test_noKitRequestStaysQueued)
 
     pythoncompute_set_wakeup(testWakeup); // installing wakes for the queued request
     CPPUNIT_ASSERT_EQUAL(1, g_nWakeups);
-    const std::string emitted = takeLastEmitJson();
-    CPPUNIT_ASSERT_EQUAL(u"result=1"_ustr, requestField(emitted, "code"));
+    const TakenRequest emitted = takeLastEmit();
+    CPPUNIT_ASSERT_EQUAL(u"result=1"_ustr, OUString::fromUtf8(emitted.code));
     CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
-}
-
-CPPUNIT_TEST_FIXTURE(Test, test_requestFieldsSurviveEscaping)
-{
-    // The emitted request is real JSON: quotes, backslashes and newlines in the code
-    // decode back to the original text.
-    const OUString sCode = u"s = \"id\"\nresult = s + '\\\\'"_ustr;
-    mxPy->getPy(sCode, {});
-    CPPUNIT_ASSERT_EQUAL(sCode, requestField(takeLastEmitJson(), "code"));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_withoutKitIsDisabled)
@@ -288,7 +352,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_withoutKitIsDisabled)
     // nothing takes requests: the cell is the Blocked error at once, nothing queued.
     setKitBrokers(false);
     uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=desktop"_ustr, {}) >>= xVol);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=desktop"_ustr, {}) >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol->addResultListener(xLis);
     double fBlocked = 0;
@@ -302,21 +366,21 @@ CPPUNIT_TEST_FIXTURE(Test, test_everyQueuedRequestWakes)
     // Each new request wakes the kit, also when an earlier drain took nothing (a load was
     // ongoing): no flag may swallow later wakeups. A cache hit queues nothing and does not.
     pythoncompute_set_wakeup(testWakeup);
-    mxPy->getPy(u"result=w1"_ustr, {});
+    mxPy->getPy(cellA1(), u"result=w1"_ustr, {});
     CPPUNIT_ASSERT_EQUAL(1, g_nWakeups);
-    mxPy->getPy(u"result=w2"_ustr, {}); // the kit has not drained
+    mxPy->getPy(cellA1(), u"result=w2"_ustr, {}); // the kit has not drained
     CPPUNIT_ASSERT_EQUAL(2, g_nWakeups);
-    mxPy->getPy(u"result=w2"_ustr, {});
+    mxPy->getPy(cellA1(), u"result=w2"_ustr, {});
     CPPUNIT_ASSERT_EQUAL(2, g_nWakeups);
-    takeLastEmitJson();
+    takeLastEmit();
     CPPUNIT_ASSERT_EQUAL(size_t(2), g_aTaken.size());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_undeliveredRequestsRequeuedInOrder)
 {
-    mxPy->getPy(u"result=q1"_ustr, {});
-    mxPy->getPy(u"result=q2"_ustr, {});
-    mxPy->getPy(u"result=q3"_ustr, {});
+    mxPy->getPy(cellA1(), u"result=q1"_ustr, {});
+    mxPy->getPy(cellA1(), u"result=q2"_ustr, {});
+    mxPy->getPy(cellA1(), u"result=q3"_ustr, {});
     g_nRefuseAfter = 1;
     g_aTaken.clear();
     {
@@ -330,8 +394,8 @@ CPPUNIT_TEST_FIXTURE(Test, test_undeliveredRequestsRequeuedInOrder)
         SolarMutexReleaser aReleaser;
         CPPUNIT_ASSERT_EQUAL(2, pythoncompute_take_requests(testRequestCb, nullptr));
     }
-    CPPUNIT_ASSERT_EQUAL(u"result=q2"_ustr, requestField(g_aTaken[0], "code"));
-    CPPUNIT_ASSERT_EQUAL(u"result=q3"_ustr, requestField(g_aTaken[1], "code"));
+    CPPUNIT_ASSERT_EQUAL(u"result=q2"_ustr, OUString::fromUtf8(g_aTaken[0].code));
+    CPPUNIT_ASSERT_EQUAL(u"result=q3"_ustr, OUString::fromUtf8(g_aTaken[1].code));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_recalcsOfOneCellLeaveOneEntry)
@@ -341,7 +405,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_recalcsOfOneCellLeaveOneEntry)
     for (int i = 0; i < 100; ++i)
     {
         uno::Reference<sheet::XVolatileResult> xVol;
-        CPPUNIT_ASSERT(mxPy->getPy(u"result=same"_ustr, {}) >>= xVol);
+        CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=same"_ustr, {}) >>= xVol);
         if (i == 0)
             xFirst = xVol;
         CPPUNIT_ASSERT_EQUAL(xFirst.get(), xVol.get());
@@ -353,24 +417,24 @@ CPPUNIT_TEST_FIXTURE(Test, test_reentrantGetPyFromRequestCallback)
 {
     // T17: the request callback runs outside the AddIn's state; re-entering getPy()
     // from it (as a kit poll callback could) must not deadlock or lose the request.
-    mxPy->getPy(u"result=outer"_ustr, {});
-    auto cb = [](void* pPy, const char*, int32_t) -> int {
+    mxPy->getPy(cellA1(), u"result=outer"_ustr, {});
+    auto cb = [](void* pPy, const pythoncompute_request*) -> int {
         SolarMutexGuard aGuard; // like any Calc caller
         static_cast<org::collaboraoffice::sheet::addin::XPythonComputeFunctions*>(pPy)->getPy(
-            u"result=inner"_ustr, {});
+            cellA1(), u"result=inner"_ustr, {});
         return 1;
     };
     {
         SolarMutexReleaser aReleaser;
         CPPUNIT_ASSERT_EQUAL(1, pythoncompute_take_requests(cb, mxPy.get()));
     }
-    CPPUNIT_ASSERT_EQUAL(u"result=inner"_ustr, requestField(takeLastEmitJson(), "code"));
+    CPPUNIT_ASSERT_EQUAL(u"result=inner"_ustr, OUString::fromUtf8(takeLastEmit().code));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_emitterCompleteRoundTrip)
 {
 
-    cpo::uno::Any aRet = mxPy->getPy(u"result=1+1"_ustr, {});
+    cpo::uno::Any aRet = mxPy->getPy(cellA1(), u"result=1+1"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol;
     CPPUNIT_ASSERT(aRet >>= xVol);
 
@@ -381,37 +445,32 @@ CPPUNIT_TEST_FIXTURE(Test, test_emitterCompleteRoundTrip)
     CPPUNIT_ASSERT(xLis->at(0) >>= fBusy);
     CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, GetDoubleErrorValue(fBusy));
 
-    const std::string emitted = takeLastEmitJson();
-    CPPUNIT_ASSERT(!emitted.empty());
-    CPPUNIT_ASSERT(emitted.find("\"mode\": \"isolated\"") != std::string::npos
-                   || emitted.find("\"mode\":\"isolated\"") != std::string::npos);
-    CPPUNIT_ASSERT_EQUAL(u"result=1+1"_ustr, requestField(emitted, "code"));
-    const OUString sId = requestField(emitted, "id");
+    const TakenRequest emitted = takeLastEmit();
+    CPPUNIT_ASSERT(!emitted.id.isEmpty());
+    CPPUNIT_ASSERT(!emitted.hasData);
+    CPPUNIT_ASSERT_EQUAL(u"result=1+1"_ustr, OUString::fromUtf8(emitted.code));
+    const OUString sId = emitted.id;
     CPPUNIT_ASSERT(!sId.isEmpty());
 
-    const std::string badComplete = "{\"id\":\"not-this-id\",\"status\":\"ok\",\"result\":2}";
-    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_complete(
-                                badComplete.data(), static_cast<sal_Int32>(badComplete.size())));
+    // A reply to another id should finish nothing.
+    CPPUNIT_ASSERT_EQUAL(0, completeOk(u"not-this-id"_ustr, 2));
 
-    const OString aIdUtf8 = OUStringToOString(sId, RTL_TEXTENCODING_UTF8);
-    const std::string okComplete
-        = std::string("{\"id\":\"") + aIdUtf8.getStr() + "\",\"status\":\"ok\",\"result\":2}";
-    CPPUNIT_ASSERT_EQUAL(1, pythoncompute_complete(okComplete.data(),
-                                                        static_cast<sal_Int32>(okComplete.size())));
+    // The matching reply should finish the request with its result.
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sId, 2));
 
     CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xLis->count());
     double f = 0.0;
     CPPUNIT_ASSERT(xLis->last() >>= f);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, f, 1e-12);
 
-    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_complete(okComplete.data(),
-                                                        static_cast<sal_Int32>(okComplete.size())));
+    // A second reply to the same id should find nothing pending.
+    CPPUNIT_ASSERT_EQUAL(0, completeOk(sId, 2));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_emitterCompleteServiceError)
 {
 
-    cpo::uno::Any aRet = mxPy->getPy(u"result=err"_ustr, {});
+    cpo::uno::Any aRet = mxPy->getPy(cellA1(), u"result=err"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol;
     CPPUNIT_ASSERT(aRet >>= xVol);
 
@@ -422,14 +481,11 @@ CPPUNIT_TEST_FIXTURE(Test, test_emitterCompleteServiceError)
     CPPUNIT_ASSERT(xLis->at(0) >>= fBusy);
     CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, GetDoubleErrorValue(fBusy));
 
-    const std::string emitted = takeLastEmitJson();
-    const OUString sId = requestField(emitted, "id");
+    const TakenRequest emitted = takeLastEmit();
+    const OUString sId = emitted.id;
     CPPUNIT_ASSERT(!sId.isEmpty());
-    const OString aIdUtf8 = OUStringToOString(sId, RTL_TEXTENCODING_UTF8);
-    const std::string errComplete = std::string("{\"id\":\"") + aIdUtf8.getStr()
-                                    + "\",\"status\":\"error\",\"error\":\"boom\"}";
-    CPPUNIT_ASSERT_EQUAL(1, pythoncompute_complete(
-                                errComplete.data(), static_cast<sal_Int32>(errComplete.size())));
+    CPPUNIT_ASSERT_EQUAL(
+        1, completeStr(errorReply(OUStringToOString(sId, RTL_TEXTENCODING_UTF8), "boom")));
 
     CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xLis->count());
     double fErr = 0.0;
@@ -438,9 +494,9 @@ CPPUNIT_TEST_FIXTURE(Test, test_emitterCompleteServiceError)
 
     // An error from the user's code is deterministic: same args, same object, no resend.
     uno::Reference<sheet::XVolatileResult> xAgain;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=err"_ustr, {}) >>= xAgain);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=err"_ustr, {}) >>= xAgain);
     CPPUNIT_ASSERT_EQUAL(xVol.get(), xAgain.get());
-    CPPUNIT_ASSERT(takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_lateResultOfOldRequestKeepsNewEntry)
@@ -449,24 +505,24 @@ CPPUNIT_TEST_FIXTURE(Test, test_lateResultOfOldRequestKeepsNewEntry)
     // (duplicate) result for the old id must not touch the new entry; the new result lands.
     pythoncompute_set_retry_ms_for_tests(0);
     uno::Reference<sheet::XVolatileResult> xVol1;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=t3"_ustr, {}) >>= xVol1);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=t3"_ustr, {}) >>= xVol1);
     const OUString sId1 = takeEmittedId();
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId1, "\"status\":\"error\",\"error\":\"x\",\"transient\":true")));
+    CPPUNIT_ASSERT_EQUAL(1, completeTransient(sId1, u"x"_ustr));
 
     uno::Reference<sheet::XVolatileResult> xVol2;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=t3"_ustr, {}) >>= xVol2);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=t3"_ustr, {}) >>= xVol2);
     const OUString sId2 = takeEmittedId();
     CPPUNIT_ASSERT(sId1 != sId2);
 
-    CPPUNIT_ASSERT_EQUAL(0, completeStr(reply(sId1, "\"status\":\"ok\",\"result\":1")));
+    CPPUNIT_ASSERT_EQUAL(0, completeOk(sId1, 1));
     uno::Reference<sheet::XVolatileResult> xAgain;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=t3"_ustr, {}) >>= xAgain);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=t3"_ustr, {}) >>= xAgain);
     CPPUNIT_ASSERT_EQUAL(xVol2.get(), xAgain.get()); // the late result left the new entry
-    CPPUNIT_ASSERT(takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
 
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol2->addResultListener(xLis);
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId2, "\"status\":\"ok\",\"result\":2")));
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sId2, 2));
     double fVal = 0;
     CPPUNIT_ASSERT(xLis->last() >>= fVal);
     CPPUNIT_ASSERT_EQUAL(2.0, fVal);
@@ -477,22 +533,21 @@ CPPUNIT_TEST_FIXTURE(Test, test_transientErrorRetriesAfterWindow)
     // a resend after it.
     // Calc's ScAddInListener keeps the volatile alive; so does this test.
     uno::Reference<sheet::XVolatileResult> xKeep;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=transient"_ustr, {}) >>= xKeep);
-    const OUString sId = requestField(takeLastEmitJson(), "id");
-    CPPUNIT_ASSERT_EQUAL(
-        1, completeStr(reply(sId, "\"status\":\"error\",\"error\":\"Python compute timed out\",\"transient\":true")));
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=transient"_ustr, {}) >>= xKeep);
+    const OUString sId = takeLastEmit().id;
+    CPPUNIT_ASSERT_EQUAL(1, completeTransient(sId, u"Python compute timed out"_ustr));
 
     for (int i = 0; i < 10; ++i)
-        mxPy->getPy(u"result=transient"_ustr, {});
-    CPPUNIT_ASSERT(takeLastEmitJson().empty());
+        mxPy->getPy(cellA1(), u"result=transient"_ustr, {});
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
 
     pythoncompute_set_retry_ms_for_tests(0);
     uno::Reference<sheet::XVolatileResult> xKeep2;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=transient2"_ustr, {}) >>= xKeep2);
-    const OUString sId2 = requestField(takeLastEmitJson(), "id");
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId2, "\"status\":\"error\",\"error\":\"x\",\"transient\":true")));
-    mxPy->getPy(u"result=transient2"_ustr, {});
-    CPPUNIT_ASSERT(!takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=transient2"_ustr, {}) >>= xKeep2);
+    const OUString sId2 = takeLastEmit().id;
+    CPPUNIT_ASSERT_EQUAL(1, completeTransient(sId2, u"x"_ustr));
+    mxPy->getPy(cellA1(), u"result=transient2"_ustr, {});
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_completeWithValidIdButMalformedResult)
@@ -500,7 +555,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_completeWithValidIdButMalformedResult)
     // K-1: the id decodes but a later field does not (a lone surrogate). The pending cell
     // finishes #VALUE! at once; it does not stay #BUSY! (no other reply will come).
     uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=lone"_ustr, {}) >>= xVol);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=lone"_ustr, {}) >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol->addResultListener(xLis);
     const OUString sId = takeEmittedId();
@@ -514,7 +569,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_getPyBusyUntilFinish)
 {
     // Waiting is the Busy error; a finished result that is the text "#BUSY!" is that text.
     uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result='#BUSY!'"_ustr, {}) >>= xVol);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result='#BUSY!'"_ustr, {}) >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol->addResultListener(xLis);
     double fBusy = 0;
@@ -522,7 +577,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_getPyBusyUntilFinish)
     CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, GetDoubleErrorValue(fBusy));
 
     const OUString sId = takeEmittedId();
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId, R"("status":"ok","result":"#BUSY!")")));
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sId, u"#BUSY!"_ustr));
     CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, xLis->last().get<OUString>());
 }
 
@@ -530,16 +585,16 @@ CPPUNIT_TEST_FIXTURE(Test, test_completeTriState)
 {
     CPPUNIT_ASSERT_EQUAL(-1, pythoncompute_complete(nullptr, 0));
     CPPUNIT_ASSERT_EQUAL(-1, completeStr("not json"));
-    CPPUNIT_ASSERT_EQUAL(0, completeStr("{\"id\":\"py-999999\",\"status\":\"ok\",\"result\":1}"));
+    CPPUNIT_ASSERT_EQUAL(0, completeOk(u"py-999999"_ustr, 1));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_malformedAndDeepResultIsCached)
 {
     uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=deep"_ustr, {}) >>= xVol);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=deep"_ustr, {}) >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol->addResultListener(xLis);
-    const OUString sId = requestField(takeLastEmitJson(), "id");
+    const OUString sId = takeLastEmit().id;
     std::string deep(100000, '[');
     deep += std::string(100000, ']');
     CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId, "\"status\":\"ok\",\"result\":" + deep)));
@@ -550,9 +605,9 @@ CPPUNIT_TEST_FIXTURE(Test, test_malformedAndDeepResultIsCached)
     // A reply that cannot be parsed is deterministic: cached, never resent.
     pythoncompute_set_retry_ms_for_tests(0);
     uno::Reference<sheet::XVolatileResult> xAgain;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=deep"_ustr, {}) >>= xAgain);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=deep"_ustr, {}) >>= xAgain);
     CPPUNIT_ASSERT_EQUAL(xVol.get(), xAgain.get());
-    CPPUNIT_ASSERT(takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
 }
 
 OUString oversizeCode(int nBytes)
@@ -565,7 +620,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_oversizeRequestIsValueError)
     constexpr int kOversizeRequestBytes = 4096;
     pythoncompute_set_max_payload_bytes(1024);
     uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(oversizeCode(kOversizeRequestBytes), {}) >>= xVol);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), oversizeCode(kOversizeRequestBytes), {}) >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol->addResultListener(xLis);
     double f = 0;
@@ -576,46 +631,57 @@ CPPUNIT_TEST_FIXTURE(Test, test_oversizeRequestIsValueError)
     // Transient: a cap raised later (the kit installs after a load-time recalc) lets it go.
     pythoncompute_set_max_payload_bytes(2 * kOversizeRequestBytes);
     pythoncompute_set_retry_ms_for_tests(0);
-    mxPy->getPy(oversizeCode(kOversizeRequestBytes), {});
+    mxPy->getPy(cellA1(), oversizeCode(kOversizeRequestBytes), {});
+    CPPUNIT_ASSERT_EQUAL(1, pythoncompute_queued_count_for_tests());
+    takeLastEmit();
+
+    // The payload cap counts code (11 bytes) plus data JSON (1 byte), excluding id and framing.
+    // A cap of 11 should refuse and 12 should queue.
+    pythoncompute_set_max_payload_bytes(11);
+    mxPy->getPy(cellA1(), u"result=data"_ustr, { cpo::uno::Any(7.0) });
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+
+    pythoncompute_set_max_payload_bytes(12);
+    mxPy->getPy(cellA1(), u"result=data"_ustr, { cpo::uno::Any(7.0) });
     CPPUNIT_ASSERT_EQUAL(1, pythoncompute_queued_count_for_tests());
 }
 
+// Past 64 x max_payload_bytes (at least 1 GiB) of held requests, a new request should fail
+// with transient #N/A and retry once a result frees room after the retry window.
 CPPUNIT_TEST_FIXTURE(Test, test_heldBytesBackstopFailsTransient)
 {
-    // Past 64 x max_payload_bytes (at least 1 GiB) of held request JSON a new request is a
-    // transient #N/A;
-    // once a result frees room and the retry window passes, the same args are sent.
     const OUString sPad = OUString::createFromAscii(std::string(1000, 'x'));
     auto code = [&](int i) -> OUString { return "result=" + OUString::number(100 + i) + "#" + sPad; };
-    mxPy->getPy(code(0), {});
-    const std::string aFirst = takeLastEmitJson();
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(requestField(aFirst, "id"),
-                                              "\"status\":\"ok\",\"result\":1")));
+    mxPy->getPy(cellA1(), code(0), {});
+    const TakenRequest aFirst = takeLastEmit();
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(aFirst.id, 1));
     pythoncompute_set_min_held_bytes_for_tests(0); // test the derived part
-    pythoncompute_set_max_payload_bytes(static_cast<sal_Int64>(aFirst.size()) + 16); // 64 fit
+    // Each request counts its code plus per-request overhead, fitting 64 requests exactly.
+    pythoncompute_set_max_payload_bytes(static_cast<sal_Int64>(aFirst.code.size())
+                                        + co::pythoncompute::kRequestOverheadBytes);
     pythoncompute_set_retry_ms_for_tests(0);
 
     std::vector<uno::Reference<sheet::XVolatileResult>> aKeep;
     for (int i = 1; i <= 64; ++i)
     {
         uno::Reference<sheet::XVolatileResult> xVol;
-        CPPUNIT_ASSERT(mxPy->getPy(code(i), {}) >>= xVol);
+        CPPUNIT_ASSERT(mxPy->getPy(cellA1(), code(i), {}) >>= xVol);
         aKeep.push_back(xVol);
     }
     CPPUNIT_ASSERT_EQUAL(64, pythoncompute_queued_count_for_tests());
 
     uno::Reference<sheet::XVolatileResult> xOver;
-    CPPUNIT_ASSERT(mxPy->getPy(code(65), {}) >>= xOver);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), code(65), {}) >>= xOver);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xOver->addResultListener(xLis);
     CPPUNIT_ASSERT_EQUAL(cpo::uno::TypeClass_VOID, xLis->last().getValueTypeClass()); // #N/A
     CPPUNIT_ASSERT_EQUAL(64, pythoncompute_queued_count_for_tests());
 
     // One result frees room: the retry is queued.
-    const OUString sOne = requestField(takeLastEmitJson(), "id"); // hands off 16, last of them
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sOne, "\"status\":\"ok\",\"result\":1")));
+    const OUString sOne = takeLastEmit().id; // hands off 16, last of them
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sOne, 1));
     uno::Reference<sheet::XVolatileResult> xRetry;
-    CPPUNIT_ASSERT(mxPy->getPy(code(65), {}) >>= xRetry);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), code(65), {}) >>= xRetry);
     CPPUNIT_ASSERT(xRetry != xOver);
     CPPUNIT_ASSERT_EQUAL(64 - 16 + 1, pythoncompute_queued_count_for_tests());
 }
@@ -626,46 +692,44 @@ CPPUNIT_TEST_FIXTURE(Test, test_handOffBudgetHoldsRequestsUntilResults)
     // The rest wait (#BUSY!, never refused) and go, oldest first, as results come.
     const OUString sPad = OUString::createFromAscii(std::string(400, 'x'));
     auto code = [&](int i) -> OUString { return "result=" + OUString::number(10 + i) + "#" + sPad; };
-    mxPy->getPy(code(0), {});
-    const std::string aFirst = takeLastEmitJson();
-    const sal_Int64 nSize = static_cast<sal_Int64>(aFirst.size());
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(requestField(aFirst, "id"),
-                                              "\"status\":\"ok\",\"result\":1")));
-    pythoncompute_set_max_payload_bytes(nSize + 16); // 16 requests fit, a 17th does not
+    mxPy->getPy(cellA1(), code(0), {});
+    const TakenRequest aFirst = takeLastEmit();
+    const sal_Int64 nSize = static_cast<sal_Int64>(aFirst.code.size());
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(aFirst.id, 1));
+    // With per-request overhead included, 16 requests fit and a 17th waits.
+    pythoncompute_set_max_payload_bytes(nSize + co::pythoncompute::kRequestOverheadBytes);
     pythoncompute_set_wakeup(testWakeup);
 
     std::vector<uno::Reference<sheet::XVolatileResult>> aKeep;
     for (int i = 1; i <= 20; ++i)
     {
         uno::Reference<sheet::XVolatileResult> xVol;
-        CPPUNIT_ASSERT(mxPy->getPy(code(i), {}) >>= xVol);
+        CPPUNIT_ASSERT(mxPy->getPy(cellA1(), code(i), {}) >>= xVol);
         aKeep.push_back(xVol);
     }
 
     // An undelivered batch gives its reservation back.
     g_nRefuseAfter = 0;
-    takeLastEmitJson();
+    takeLastEmit();
     CPPUNIT_ASSERT_EQUAL(20, pythoncompute_queued_count_for_tests());
     g_nRefuseAfter = -1;
 
-    takeLastEmitJson();
+    takeLastEmit();
     CPPUNIT_ASSERT_EQUAL(size_t(16), g_aTaken.size());
     CPPUNIT_ASSERT_EQUAL(4, pythoncompute_queued_count_for_tests());
-    const std::vector<std::string> aHeld = g_aTaken;
-    CPPUNIT_ASSERT(takeLastEmitJson().empty()); // nothing more until a result
+    const std::vector<TakenRequest> aHeld = g_aTaken;
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty()); // nothing more until a result
 
     // A result frees room for exactly one more: the oldest waiting one, after a wakeup.
     const int nWakeups = g_nWakeups;
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(requestField(aHeld[0], "id"),
-                                              "\"status\":\"ok\",\"result\":1")));
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(aHeld[0].id, 1));
     CPPUNIT_ASSERT_EQUAL(nWakeups + 1, g_nWakeups);
-    CPPUNIT_ASSERT_EQUAL(code(17), requestField(takeLastEmitJson(), "code"));
+    CPPUNIT_ASSERT_EQUAL(code(17), OUString::fromUtf8(takeLastEmit().code));
     CPPUNIT_ASSERT_EQUAL(size_t(1), g_aTaken.size());
 
     // An error result frees room too.
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(requestField(aHeld[1], "id"),
-                                              "\"status\":\"error\",\"error\":\"x\",\"transient\":true")));
-    CPPUNIT_ASSERT_EQUAL(code(18), requestField(takeLastEmitJson(), "code"));
+    CPPUNIT_ASSERT_EQUAL(1, completeTransient(aHeld[1].id, u"x"_ustr));
+    CPPUNIT_ASSERT_EQUAL(code(18), OUString::fromUtf8(takeLastEmit().code));
     CPPUNIT_ASSERT_EQUAL(2, pythoncompute_queued_count_for_tests());
 }
 
@@ -684,13 +748,13 @@ public:
 CPPUNIT_TEST_FIXTURE(Test, test_throwingListenerDoesNotStarveOthers)
 {
     uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=lis"_ustr, {}) >>= xVol);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=lis"_ustr, {}) >>= xVol);
     rtl::Reference<ThrowingResultListener> xBad(new ThrowingResultListener);
     rtl::Reference<CapturingResultListener> xGood(new CapturingResultListener);
     xVol->addResultListener(xBad);
     xVol->addResultListener(xGood);
-    const OUString sId = requestField(takeLastEmitJson(), "id");
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId, "\"status\":\"ok\",\"result\":5")));
+    const OUString sId = takeLastEmit().id;
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sId, 5));
     double f = 0;
     CPPUNIT_ASSERT(xGood->last() >>= f);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0, f, 1e-12);
@@ -705,14 +769,14 @@ CPPUNIT_TEST_FIXTURE(Test, test_requestIdsUnique)
     {
         // Distinct code → distinct cache keys so each call still emits.
         const OUString sCode = "result=" + OUString::number(static_cast<sal_Int32>(i));
-        cpo::uno::Any aRet = mxPy->getPy(sCode, {});
+        cpo::uno::Any aRet = mxPy->getPy(cellA1(), sCode, {});
         uno::Reference<sheet::XVolatileResult> xVol;
         CPPUNIT_ASSERT(aRet >>= xVol);
         CPPUNIT_ASSERT(xVol.is());
 
-        const std::string emitted = takeLastEmitJson();
-        CPPUNIT_ASSERT(!emitted.empty());
-        const OUString sId = requestField(emitted, "id");
+        const TakenRequest emitted = takeLastEmit();
+        CPPUNIT_ASSERT(!emitted.id.isEmpty());
+        const OUString sId = emitted.id;
         CPPUNIT_ASSERT(!sId.isEmpty());
         CPPUNIT_ASSERT_MESSAGE("duplicate request id", aIds.insert(sId).second);
     }
@@ -722,27 +786,66 @@ CPPUNIT_TEST_FIXTURE(Test, test_requestIdsUnique)
 CPPUNIT_TEST_FIXTURE(Test, test_volatileIdentitySameArgs)
 {
 
-    cpo::uno::Any aRet1 = mxPy->getPy(u"result=identity"_ustr, {});
+    cpo::uno::Any aRet1 = mxPy->getPy(cellA1(), u"result=identity"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol1;
     CPPUNIT_ASSERT(aRet1 >>= xVol1);
     CPPUNIT_ASSERT(xVol1.is());
-    const std::string emit1 = takeLastEmitJson();
-    CPPUNIT_ASSERT(!emit1.empty());
+    const TakenRequest emit1 = takeLastEmit();
+    CPPUNIT_ASSERT(!emit1.id.isEmpty());
 
-    cpo::uno::Any aRet2 = mxPy->getPy(u"result=identity"_ustr, {});
+    cpo::uno::Any aRet2 = mxPy->getPy(cellA1(), u"result=identity"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol2;
     CPPUNIT_ASSERT(aRet2 >>= xVol2);
     CPPUNIT_ASSERT(xVol2.is());
     CPPUNIT_ASSERT_EQUAL(xVol1.get(), xVol2.get());
-    CPPUNIT_ASSERT(takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
 
     cpo::uno::Sequence<cpo::uno::Any> aData{ cpo::uno::Any(sal_Int32(7)) };
-    cpo::uno::Any aRet3 = mxPy->getPy(u"result=identity"_ustr, aData);
+    cpo::uno::Any aRet3 = mxPy->getPy(cellA1(), u"result=identity"_ustr, aData);
     uno::Reference<sheet::XVolatileResult> xVol3;
     CPPUNIT_ASSERT(aRet3 >>= xVol3);
     CPPUNIT_ASSERT(xVol3.is());
     CPPUNIT_ASSERT(xVol3.get() != xVol1.get());
-    CPPUNIT_ASSERT(!takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+}
+
+// Code should stay raw UTF-8 without escaping quotes, backslashes, newlines, or non-ASCII.
+CPPUNIT_TEST_FIXTURE(Test, test_requestCodeIsRawUtf8)
+{
+    mxPy->getPy(cellA1(), u"s = \"id\"\nresult = s + '\\\\\u00e9'"_ustr, {});
+    CPPUNIT_ASSERT_EQUAL(std::string("s = \"id\"\nresult = s + '\\\\\xC3\xA9'"),
+                         takeLastEmit().code);
+}
+
+// An empty data argument should send null data and differ from omitting the data argument.
+CPPUNIT_TEST_FIXTURE(Test, test_requestKeyDistinguishesNullAndNoData)
+{
+    uno::Reference<sheet::XVolatileResult> xNull;
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=x"_ustr, { cpo::uno::Any() }) >>= xNull);
+    const TakenRequest aNull = takeLastEmit();
+    CPPUNIT_ASSERT(!aNull.id.isEmpty());
+    CPPUNIT_ASSERT(aNull.hasData);
+    CPPUNIT_ASSERT_EQUAL(std::string("null"), aNull.data);
+
+    uno::Reference<sheet::XVolatileResult> xNone;
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=x"_ustr, {}) >>= xNone);
+    const TakenRequest aNone = takeLastEmit();
+    CPPUNIT_ASSERT(!aNone.id.isEmpty());
+    CPPUNIT_ASSERT(!aNone.hasData);
+    CPPUNIT_ASSERT(xNull.get() != xNone.get());
+}
+
+// Concatenated code and data bytes that match another call's code should not collide in cache.
+CPPUNIT_TEST_FIXTURE(Test, test_requestKeySeparatesCodeFromData)
+{
+    uno::Reference<sheet::XVolatileResult> xJoined;
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=1null"_ustr, {}) >>= xJoined);
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+
+    uno::Reference<sheet::XVolatileResult> xSplit;
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=1"_ustr, { cpo::uno::Any() }) >>= xSplit);
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+    CPPUNIT_ASSERT(xJoined.get() != xSplit.get());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_paramCacheIdentityUnderPressure)
@@ -757,23 +860,23 @@ CPPUNIT_TEST_FIXTURE(Test, test_paramCacheIdentityUnderPressure)
     for (int i = 0; i < nKeys; ++i)
     {
         const OUString sCode = "result=pressure_" + OUString::number(static_cast<sal_Int32>(i));
-        cpo::uno::Any aRet = mxPy->getPy(sCode, {});
+        cpo::uno::Any aRet = mxPy->getPy(cellA1(), sCode, {});
         uno::Reference<sheet::XVolatileResult> xVol;
         CPPUNIT_ASSERT(aRet >>= xVol);
         CPPUNIT_ASSERT(xVol.is());
         // Distinct args -> a fresh emit each time (no cache hit).
-        CPPUNIT_ASSERT(!takeLastEmitJson().empty());
+        CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
         if (i == 0)
             xFirst = xVol;
         aHeld.push_back(xVol);
     }
 
     // The earliest key is still referenced: same object, and no duplicate emit.
-    cpo::uno::Any aRet0 = mxPy->getPy(u"result=pressure_0"_ustr, {});
+    cpo::uno::Any aRet0 = mxPy->getPy(cellA1(), u"result=pressure_0"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol0;
     CPPUNIT_ASSERT(aRet0 >>= xVol0);
     CPPUNIT_ASSERT_EQUAL(xFirst.get(), xVol0.get());
-    CPPUNIT_ASSERT(takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_paramCacheDropsLapsedWeak)
@@ -782,114 +885,266 @@ CPPUNIT_TEST_FIXTURE(Test, test_paramCacheDropsLapsedWeak)
     // lapses and the same params allocate a fresh object + re-emit.
 
     {
-        cpo::uno::Any aRet = mxPy->getPy(u"result=lapse"_ustr, {});
+        cpo::uno::Any aRet = mxPy->getPy(cellA1(), u"result=lapse"_ustr, {});
         uno::Reference<sheet::XVolatileResult> xVol;
         CPPUNIT_ASSERT(aRet >>= xVol);
         CPPUNIT_ASSERT(xVol.is());
-        const std::string emitted = takeLastEmitJson();
-        CPPUNIT_ASSERT(!emitted.empty());
+        const TakenRequest emitted = takeLastEmit();
+        CPPUNIT_ASSERT(!emitted.id.isEmpty());
 
         // Complete the request so the pending map drops its strong reference;
         // an in-flight #BUSY! volatile is deliberately kept alive until then.
-        const OUString sId = requestField(emitted, "id");
-        const OString aIdUtf8 = OUStringToOString(sId, RTL_TEXTENCODING_UTF8);
-        const std::string okComplete
-            = std::string("{\"id\":\"") + aIdUtf8.getStr() + "\",\"status\":\"ok\",\"result\":1}";
-        CPPUNIT_ASSERT_EQUAL(1, pythoncompute_complete(
-                                    okComplete.data(), static_cast<sal_Int32>(okComplete.size())));
+        CPPUNIT_ASSERT_EQUAL(1, completeOk(emitted.id, 1));
     }
 
     // Cell reference dropped + request finished -> weak lapses; same params
     // miss the cache and re-emit a fresh request.
-    cpo::uno::Any aRet2 = mxPy->getPy(u"result=lapse"_ustr, {});
+    cpo::uno::Any aRet2 = mxPy->getPy(cellA1(), u"result=lapse"_ustr, {});
     uno::Reference<sheet::XVolatileResult> xVol2;
     CPPUNIT_ASSERT(aRet2 >>= xVol2);
     CPPUNIT_ASSERT(xVol2.is());
-    CPPUNIT_ASSERT(!takeLastEmitJson().empty());
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+}
+
+// Cell position cache key and hard recalc
+
+// Identical calls at different positions (sheet, col, row, or sentinel) should get
+// separate results and requests.
+CPPUNIT_TEST_FIXTURE(Test, test_cacheKeyIncludesCellPosition)
+{
+    const table::CellAddress aCells[] = {
+        table::CellAddress(0, 0, 0),
+        table::CellAddress(0, 0, 1),
+        table::CellAddress(0, 1, 0),
+        table::CellAddress(1, 0, 0),
+        table::CellAddress(-1, -1, -1),
+    };
+    std::vector<uno::Reference<sheet::XVolatileResult>> aVols;
+    for (const table::CellAddress& rCell : aCells)
+    {
+        uno::Reference<sheet::XVolatileResult> xVol;
+        CPPUNIT_ASSERT(mxPy->getPy(rCell, u"result=rand"_ustr, {}) >>= xVol);
+        CPPUNIT_ASSERT(xVol.is());
+        CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+        for (const auto& xPrev : aVols)
+            CPPUNIT_ASSERT(xVol.get() != xPrev.get());
+        aVols.push_back(xVol);
+    }
+
+    // Repeating the same call at the first cell should hit its cache entry.
+    uno::Reference<sheet::XVolatileResult> xAgain;
+    CPPUNIT_ASSERT(mxPy->getPy(aCells[0], u"result=rand"_ustr, {}) >>= xAgain);
+    CPPUNIT_ASSERT_EQUAL(aVols[0].get(), xAgain.get());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
+
+    // Two distinct formulas in the same cell should stay cached independently.
+    uno::Reference<sheet::XVolatileResult> xOtherCall;
+    CPPUNIT_ASSERT(mxPy->getPy(aCells[0], u"result=other"_ustr, {}) >>= xOtherCall);
+    CPPUNIT_ASSERT(xOtherCall.get() != aVols[0].get());
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+    uno::Reference<sheet::XVolatileResult> xFirstStillCached;
+    CPPUNIT_ASSERT(mxPy->getPy(aCells[0], u"result=rand"_ustr, {}) >>= xFirstStillCached);
+    CPPUNIT_ASSERT_EQUAL(aVols[0].get(), xFirstStillCached.get());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
+}
+
+// Hard recalculation should invalidate only matching sheets, reuse the result object,
+// and defer the #BUSY! update without overwriting a reply that arrives first.
+CPPUNIT_TEST_FIXTURE(Test, test_hardRecalcInvalidatesAndReusesVolatile)
+{
+    // Complete one cell on sheet 0 and one on sheet 1.
+    const table::CellAddress aSheet0A1(0, 0, 0);
+    const table::CellAddress aSheet1A1(1, 0, 0);
+
+    uno::Reference<sheet::XVolatileResult> xVol0;
+    CPPUNIT_ASSERT(mxPy->getPy(aSheet0A1, u"result=1"_ustr, {}) >>= xVol0);
+    rtl::Reference<CapturingResultListener> xLis0(new CapturingResultListener);
+    xVol0->addResultListener(xLis0);
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(takeEmittedId(), 10));
+
+    uno::Reference<sheet::XVolatileResult> xVol1;
+    CPPUNIT_ASSERT(mxPy->getPy(aSheet1A1, u"result=1"_ustr, {}) >>= xVol1);
+    rtl::Reference<CapturingResultListener> xLis1(new CapturingResultListener);
+    xVol1->addResultListener(xLis1);
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(takeEmittedId(), 20));
+
+    uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHard0(
+        xVol0, uno::UNO_QUERY);
+    uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHard1(
+        xVol1, uno::UNO_QUERY);
+    CPPUNIT_ASSERT(xHard0.is());
+    CPPUNIT_ASSERT(xHard1.is());
+
+    // Hard-recalculating sheet 1 should leave sheet 0 cached.
+    xHard0->invalidateForHardRecalc(1);
+    uno::Reference<sheet::XVolatileResult> xStill0;
+    CPPUNIT_ASSERT(mxPy->getPy(aSheet0A1, u"result=1"_ustr, {}) >>= xStill0);
+    CPPUNIT_ASSERT_EQUAL(xVol0.get(), xStill0.get());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
+
+    // Hard-recalculating sheet 1 should reuse its result object and defer #BUSY!.
+    xHard1->invalidateForHardRecalc(1);
+    uno::Reference<sheet::XVolatileResult> xRerun1;
+    CPPUNIT_ASSERT(mxPy->getPy(aSheet1A1, u"result=1"_ustr, {}) >>= xRerun1);
+    CPPUNIT_ASSERT_EQUAL(xVol1.get(), xRerun1.get());
+    const OUString sRerunId1 = takeEmittedId();
+    // Before deferred events run, only the initial Busy and 20 were delivered.
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xLis1->count());
+
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), xLis1->count());
+    double fBusy = 0.0;
+    CPPUNIT_ASSERT(xLis1->last() >>= fBusy);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, GetDoubleErrorValue(fBusy));
+
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sRerunId1, 25));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(4), xLis1->count());
+    double fVal1 = 0.0;
+    CPPUNIT_ASSERT(xLis1->last() >>= fVal1);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(25.0, fVal1, 1e-12);
+
+    // Full hard recalculation (-1) invalidates sheet 0. A reply arriving first should win over
+    // the deferred #BUSY!.
+    xHard0->invalidateForHardRecalc(-1);
+    uno::Reference<sheet::XVolatileResult> xRerun0;
+    CPPUNIT_ASSERT(mxPy->getPy(aSheet0A1, u"result=1"_ustr, {}) >>= xRerun0);
+    CPPUNIT_ASSERT_EQUAL(xVol0.get(), xRerun0.get());
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(takeEmittedId(), 99));
+    Scheduler::ProcessEventsToIdle();
+    double fVal0 = 0.0;
+    CPPUNIT_ASSERT(xLis0->last() >>= fVal0);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(99.0, fVal0, 1e-12);
+}
+
+// Hard recalculation while pending should queue a rerun only after the first reply finishes,
+// and should bypass the retry window on a transient error.
+CPPUNIT_TEST_FIXTURE(Test, test_hardRecalcWhilePendingAndOnTransientError)
+{
+    const table::CellAddress aA1(0, 0, 0);
+    uno::Reference<sheet::XVolatileResult> xVol;
+    CPPUNIT_ASSERT(mxPy->getPy(aA1, u"result=pend"_ustr, {}) >>= xVol);
+    rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
+    xVol->addResultListener(xLis);
+    const OUString sId1 = takeEmittedId();
+
+    uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHard(
+        xVol, uno::UNO_QUERY_THROW);
+    xHard->invalidateForHardRecalc(-1);
+
+    uno::Reference<sheet::XVolatileResult> xSamePending;
+    CPPUNIT_ASSERT(mxPy->getPy(aA1, u"result=pend"_ustr, {}) >>= xSamePending);
+    CPPUNIT_ASSERT_EQUAL(xVol.get(), xSamePending.get());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
+
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sId1, 1));
+    uno::Reference<sheet::XVolatileResult> xRerun;
+    CPPUNIT_ASSERT(mxPy->getPy(aA1, u"result=pend"_ustr, {}) >>= xRerun);
+    CPPUNIT_ASSERT_EQUAL(xVol.get(), xRerun.get());
+    const OUString sId2 = takeEmittedId();
+    CPPUNIT_ASSERT(sId1 != sId2);
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(sId2, 2));
+    double fVal = 0.0;
+    CPPUNIT_ASSERT(xLis->last() >>= fVal);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, fVal, 1e-12);
+
+    // Hard recalculation should bypass the transient-error retry window.
+    const table::CellAddress aA2(0, 0, 1);
+    uno::Reference<sheet::XVolatileResult> xVolErr;
+    CPPUNIT_ASSERT(mxPy->getPy(aA2, u"result=err"_ustr, {}) >>= xVolErr);
+    CPPUNIT_ASSERT_EQUAL(1, completeTransient(takeEmittedId(), u"timeout"_ustr));
+    mxPy->getPy(aA2, u"result=err"_ustr, {});
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
+
+    uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHardErr(
+        xVolErr, uno::UNO_QUERY_THROW);
+    xHardErr->invalidateForHardRecalc(0);
+    uno::Reference<sheet::XVolatileResult> xErrRerun;
+    CPPUNIT_ASSERT(mxPy->getPy(aA2, u"result=err"_ustr, {}) >>= xErrRerun);
+    CPPUNIT_ASSERT_EQUAL(xVolErr.get(), xErrRerun.get());
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+}
+
+// Hard-recalculating a superseded result object should not invalidate the newer cached entry.
+CPPUNIT_TEST_FIXTURE(Test, test_hardRecalcIgnoresSupersededVolatile)
+{
+    pythoncompute_set_retry_ms_for_tests(0);
+    const table::CellAddress aA3(0, 0, 2);
+    uno::Reference<sheet::XVolatileResult> xOldVol;
+    CPPUNIT_ASSERT(mxPy->getPy(aA3, u"result=stale"_ustr, {}) >>= xOldVol);
+    CPPUNIT_ASSERT_EQUAL(1, completeTransient(takeEmittedId(), u"timeout"_ustr));
+    uno::Reference<sheet::XVolatileResult> xNewVol;
+    CPPUNIT_ASSERT(mxPy->getPy(aA3, u"result=stale"_ustr, {}) >>= xNewVol);
+    CPPUNIT_ASSERT(xNewVol.get() != xOldVol.get());
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(takeEmittedId(), 7));
+
+    uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHardOld(
+        xOldVol, uno::UNO_QUERY_THROW);
+    xHardOld->invalidateForHardRecalc(-1);
+    uno::Reference<sheet::XVolatileResult> xStillNew;
+    CPPUNIT_ASSERT(mxPy->getPy(aA3, u"result=stale"_ustr, {}) >>= xStillNew);
+    CPPUNIT_ASSERT_EQUAL(xNewVol.get(), xStillNew.get());
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_scalars)
 {
-    using co::pythoncompute::anyToJsonFragment;
-
-    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, anyToJsonFragment(cpo::uno::Any()));
-    CPPUNIT_ASSERT_EQUAL(u"true"_ustr, anyToJsonFragment(cpo::uno::Any(true)));
-    CPPUNIT_ASSERT_EQUAL(u"false"_ustr, anyToJsonFragment(cpo::uno::Any(false)));
-    CPPUNIT_ASSERT_EQUAL(u"42"_ustr, anyToJsonFragment(cpo::uno::Any(sal_Int32(42))));
-    CPPUNIT_ASSERT_EQUAL(u"\"hi\""_ustr, anyToJsonFragment(cpo::uno::Any(u"hi"_ustr)));
-    CPPUNIT_ASSERT_EQUAL(u"\"\""_ustr, anyToJsonFragment(cpo::uno::Any(u""_ustr)));
+    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, dataJson(cpo::uno::Any()));
+    CPPUNIT_ASSERT_EQUAL(u"true"_ustr, dataJson(cpo::uno::Any(true)));
+    CPPUNIT_ASSERT_EQUAL(u"false"_ustr, dataJson(cpo::uno::Any(false)));
+    CPPUNIT_ASSERT_EQUAL(u"42"_ustr, dataJson(cpo::uno::Any(sal_Int32(42))));
+    CPPUNIT_ASSERT_EQUAL(u"\"hi\""_ustr, dataJson(cpo::uno::Any(u"hi"_ustr)));
+    CPPUNIT_ASSERT_EQUAL(u"\"\""_ustr, dataJson(cpo::uno::Any(u""_ustr)));
 }
 
+// 64-bit signed and unsigned integers should serialize accurately instead of becoming 0.
 CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_64BitIntegers)
 {
-    // K-3: Any's >>= (double&) does not take HYPER; such values must not become 0.
-    using co::pythoncompute::anyToJsonFragment;
-    CPPUNIT_ASSERT_EQUAL(u"42"_ustr, anyToJsonFragment(cpo::uno::Any(sal_Int64(42))));
-    CPPUNIT_ASSERT_EQUAL(u"-7"_ustr, anyToJsonFragment(cpo::uno::Any(sal_Int64(-7))));
-    CPPUNIT_ASSERT_EQUAL(u"4000000000"_ustr,
-                         anyToJsonFragment(cpo::uno::Any(sal_uInt64(4000000000))));
-    const std::string json = co::pythoncompute::buildExecuteRequestJson(
-        u"x"_ustr, u"result=data"_ustr, { cpo::uno::Any(sal_Int64(42)) });
-    CPPUNIT_ASSERT_MESSAGE(json, json.find("\"data\": 42") != std::string::npos);
-}
-
-CPPUNIT_TEST_FIXTURE(Test, test_withRequestIdMatchesFullBuild)
-{
-    // Splicing the id into the "_" key JSON gives the same bytes as building with the id.
-    using co::pythoncompute::buildExecuteRequestJson;
-    const cpo::uno::Sequence<cpo::uno::Any> aData{ cpo::uno::Any(1.5),
-                                                  cpo::uno::Any(u"_"_ustr) };
-    const std::string keyJson = buildExecuteRequestJson(u"_"_ustr, u"result=\"_\""_ustr, aData);
-    CPPUNIT_ASSERT_EQUAL(buildExecuteRequestJson(u"py-17"_ustr, u"result=\"_\""_ustr, aData),
-                         co::pythoncompute::withRequestId(keyJson, "py-17"));
+    CPPUNIT_ASSERT_EQUAL(u"42"_ustr, dataJson(cpo::uno::Any(sal_Int64(42))));
+    CPPUNIT_ASSERT_EQUAL(u"-7"_ustr, dataJson(cpo::uno::Any(sal_Int64(-7))));
+    CPPUNIT_ASSERT_EQUAL(u"4000000000"_ustr, dataJson(cpo::uno::Any(sal_uInt64(4000000000))));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_escapesAndNonFinite)
 {
-    using co::pythoncompute::anyToJsonFragment;
-
-    CPPUNIT_ASSERT_EQUAL(u"\"a\\\"b\""_ustr, anyToJsonFragment(cpo::uno::Any(u"a\"b"_ustr)));
-    CPPUNIT_ASSERT_EQUAL(u"\"a\\nb\""_ustr, anyToJsonFragment(cpo::uno::Any(u"a\nb"_ustr)));
-    CPPUNIT_ASSERT_EQUAL(u"\"\\u0001\""_ustr,
-                         anyToJsonFragment(cpo::uno::Any(OUString(u'\x0001'))));
+    CPPUNIT_ASSERT_EQUAL(u"\"a\\\"b\""_ustr, dataJson(cpo::uno::Any(u"a\"b"_ustr)));
+    CPPUNIT_ASSERT_EQUAL(u"\"a\\nb\""_ustr, dataJson(cpo::uno::Any(u"a\nb"_ustr)));
+    CPPUNIT_ASSERT_EQUAL(u"\"\\u0001\""_ustr, dataJson(cpo::uno::Any(OUString(u'\x0001'))));
 
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
-    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, anyToJsonFragment(cpo::uno::Any(nan)));
-    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, anyToJsonFragment(cpo::uno::Any(inf)));
-    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, anyToJsonFragment(cpo::uno::Any(-inf)));
+    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, dataJson(cpo::uno::Any(nan)));
+    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, dataJson(cpo::uno::Any(inf)));
+    CPPUNIT_ASSERT_EQUAL(u"null"_ustr, dataJson(cpo::uno::Any(-inf)));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_grids)
 {
-    using co::pythoncompute::anyToJsonFragment;
-
     cpo::uno::Sequence<cpo::uno::Any> aFlat{ cpo::uno::Any(1.0), cpo::uno::Any(2.0),
                                              cpo::uno::Any(3.0) };
     // tools::JsonWriter inserts spaces after [ and commas.
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, anyToJsonFragment(cpo::uno::Any(aFlat)));
+    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aFlat)));
 
     // Typed matrix / vector paths — 1×N / N×1 flatten like Any grids / Classic.
     cpo::uno::Sequence<double> aDRow{ 1.0, 2.0, 3.0 };
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, anyToJsonFragment(cpo::uno::Any(aDRow)));
+    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aDRow)));
 
     cpo::uno::Sequence<cpo::uno::Sequence<double>> aDRowGrid{
         cpo::uno::Sequence<double>{ 1.0, 2.0, 3.0 },
     };
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, anyToJsonFragment(cpo::uno::Any(aDRowGrid)));
+    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aDRowGrid)));
 
     cpo::uno::Sequence<cpo::uno::Sequence<double>> aDColGrid{
         cpo::uno::Sequence<double>{ 1.0 },
         cpo::uno::Sequence<double>{ 2.0 },
         cpo::uno::Sequence<double>{ 3.0 },
     };
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, anyToJsonFragment(cpo::uno::Any(aDColGrid)));
+    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aDColGrid)));
 
     cpo::uno::Sequence<cpo::uno::Sequence<double>> aDGrid{
         cpo::uno::Sequence<double>{ 1.0, 2.0 },
         cpo::uno::Sequence<double>{ 3.0, 4.0 },
     };
-    CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2], [ 3, 4]]"_ustr, anyToJsonFragment(cpo::uno::Any(aDGrid)));
+    CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2], [ 3, 4]]"_ustr, dataJson(cpo::uno::Any(aDGrid)));
 
     // Calc ranges are Sequence<Sequence<Any>> — must not emit null.
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRowGrid{
@@ -898,7 +1153,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_grids)
     };
     cpo::uno::Any aRowAny;
     aRowAny <<= aRowGrid;
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, anyToJsonFragment(aRowAny));
+    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(aRowAny));
 
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aColGrid{
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0) },
@@ -907,7 +1162,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_grids)
     };
     cpo::uno::Any aColAny;
     aColAny <<= aColGrid;
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, anyToJsonFragment(aColAny));
+    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(aColAny));
 
     // Non-flattened 2×2 mixed Any grid (production Calc shape).
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aAnyGrid{
@@ -916,42 +1171,29 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_grids)
     };
     cpo::uno::Any aGridAny;
     aGridAny <<= aAnyGrid;
-    CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2], [ 3, 4]]"_ustr, anyToJsonFragment(aGridAny));
+    CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2], [ 3, 4]]"_ustr, dataJson(aGridAny));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_buildExecuteRequestJson)
 {
-    using co::pythoncompute::buildExecuteRequestJson;
+    using co::pythoncompute::buildDataJson;
 
-    const std::string noData = buildExecuteRequestJson(u"py-1"_ustr, u"result=1"_ustr, {});
-    CPPUNIT_ASSERT_EQUAL(std::string::npos, noData.find("\"data\""));
-    CPPUNIT_ASSERT(noData.find("\"mode\": \"isolated\"") != std::string::npos
-                   || noData.find("\"mode\":\"isolated\"") != std::string::npos);
-    CPPUNIT_ASSERT_EQUAL(u"py-1"_ustr, requestField(noData, "id"));
-    CPPUNIT_ASSERT_EQUAL(u"result=1"_ustr, requestField(noData, "code"));
+    auto parseJson = [](const std::string& rJson) {
+        std::stringstream aStream{ rJson };
+        boost::property_tree::ptree aTree;
+        boost::property_tree::read_json(aStream, aTree);
+        return aTree;
+    };
 
-    cpo::uno::Sequence<cpo::uno::Any> aOne{ cpo::uno::Any(sal_Int32(7)) };
-    const std::string withScalar = buildExecuteRequestJson(u"py-2"_ustr, u"x"_ustr, aOne);
-    CPPUNIT_ASSERT(withScalar.find("\"data\": 7") != std::string::npos
-                   || withScalar.find("\"data\":7") != std::string::npos);
+    CPPUNIT_ASSERT_EQUAL(std::string(), buildDataJson({}));
 
     cpo::uno::Sequence<cpo::uno::Any> aTwo{ cpo::uno::Any(1.0), cpo::uno::Any(2.0) };
-    const std::string withArr = buildExecuteRequestJson(u"py-3"_ustr, u"x"_ustr, aTwo);
-    CPPUNIT_ASSERT(withArr.find("\"data\": [ 1, 2]") != std::string::npos
-                   || withArr.find("\"data\":[1,2]") != std::string::npos);
-
-    // Single AddIn arg that is a Calc range (Sequence<Sequence<Any>>).
-    cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRange{
-        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(2.0) },
-        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(3.0), cpo::uno::Any(4.0) },
-    };
-    cpo::uno::Sequence<cpo::uno::Any> aOneRange{ cpo::uno::Any(aRange) };
-    const std::string withRange
-        = buildExecuteRequestJson(u"py-4"_ustr, u"result=data"_ustr, aOneRange);
-    CPPUNIT_ASSERT_EQUAL(std::string::npos, withRange.find("\"data\": null"));
-    CPPUNIT_ASSERT_EQUAL(std::string::npos, withRange.find("\"data\":null"));
-    CPPUNIT_ASSERT(withRange.find("[ 1, 2]") != std::string::npos
-                   || withRange.find("[1,2]") != std::string::npos);
+    const boost::property_tree::ptree aTwoTree = parseJson(buildDataJson(aTwo));
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aTwoTree.size());
+    auto itTwo = aTwoTree.begin();
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, itTwo->second.get_value<double>(), 1e-12);
+    ++itTwo;
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, itTwo->second.get_value<double>(), 1e-12);
 
     // Multiple AddIn ranges → JSON array of grids (each range may flatten).
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRangeA{
@@ -962,14 +1204,20 @@ CPPUNIT_TEST_FIXTURE(Test, test_buildExecuteRequestJson)
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(4.0) },
     };
     cpo::uno::Sequence<cpo::uno::Any> aTwoRanges{ cpo::uno::Any(aRangeA), cpo::uno::Any(aRangeB) };
-    const std::string withMulti
-        = buildExecuteRequestJson(u"py-5"_ustr, u"result=data"_ustr, aTwoRanges);
-    CPPUNIT_ASSERT(withMulti.find("\"data\": [") != std::string::npos
-                   || withMulti.find("\"data\":[") != std::string::npos);
-    CPPUNIT_ASSERT(withMulti.find("[ 1, 2]") != std::string::npos
-                   || withMulti.find("[1,2]") != std::string::npos);
-    CPPUNIT_ASSERT(withMulti.find("[ 3, 4]") != std::string::npos
-                   || withMulti.find("[3,4]") != std::string::npos);
+    const boost::property_tree::ptree aMultiTree = parseJson(buildDataJson(aTwoRanges));
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aMultiTree.size());
+    auto itOuter = aMultiTree.begin();
+    CPPUNIT_ASSERT_EQUAL(size_t(2), itOuter->second.size());
+    auto itRowA = itOuter->second.begin();
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, itRowA->second.get_value<double>(), 1e-12);
+    ++itRowA;
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, itRowA->second.get_value<double>(), 1e-12);
+    ++itOuter;
+    CPPUNIT_ASSERT_EQUAL(size_t(2), itOuter->second.size());
+    auto itRowB = itOuter->second.begin();
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(3.0, itRowB->second.get_value<double>(), 1e-12);
+    ++itRowB;
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(4.0, itRowB->second.get_value<double>(), 1e-12);
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_jsonRejectsInvalidUtf8)
@@ -1190,13 +1438,15 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonResultToAny)
 
 CPPUNIT_TEST_FIXTURE(Test, test_anyJsonFragment_roundTrip)
 {
-    using co::pythoncompute::anyToJsonFragment;
     // Every kind fills aOut with a cell value; each case checks both the kind and the value.
     using co::pythoncompute::jsonResultToAny;
 
     auto wrapOk = [](const OUString& sFragment) {
-        return std::string("{\"id\":\"t\",\"status\":\"ok\",\"result\":")
-               + std::string(sFragment.toUtf8()) + "}";
+        tools::JsonWriter aWriter;
+        aWriter.put("id", "t");
+        aWriter.put("status", "ok");
+        aWriter.putRaw("\"result\": " + std::string(sFragment.toUtf8()));
+        return aWriter.finishAndGetAsStdString();
     };
 
     cpo::uno::Any aOut;
@@ -1207,8 +1457,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyJsonFragment_roundTrip)
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(2.0),
                                            cpo::uno::Any(3.0) },
     };
-    const OUString sRow = anyToJsonFragment(cpo::uno::Any(aRow));
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, sRow);
+    const OUString sRow = dataJson(cpo::uno::Any(aRow));
     CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, jsonResultToAny(wrapOk(sRow), aOut, sErr));
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRowMat;
     CPPUNIT_ASSERT(aOut >>= aRowMat);
@@ -1221,8 +1470,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyJsonFragment_roundTrip)
         cpo::uno::Sequence<double>{ 1.0, 2.0 },
         cpo::uno::Sequence<double>{ 3.0, 4.0 },
     };
-    const OUString sGrid = anyToJsonFragment(cpo::uno::Any(aDGrid));
-    CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2], [ 3, 4]]"_ustr, sGrid);
+    const OUString sGrid = dataJson(cpo::uno::Any(aDGrid));
     CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, jsonResultToAny(wrapOk(sGrid), aOut, sErr));
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aParsedGrid;
     CPPUNIT_ASSERT(aOut >>= aParsedGrid);
@@ -1234,7 +1482,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyJsonFragment_roundTrip)
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(u"a"_ustr) },
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(2.0), cpo::uno::Any(u"b"_ustr) },
     };
-    const OUString sMixed = anyToJsonFragment(cpo::uno::Any(aMixed));
+    const OUString sMixed = dataJson(cpo::uno::Any(aMixed));
     CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, jsonResultToAny(wrapOk(sMixed), aOut, sErr));
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aMixedOut;
     CPPUNIT_ASSERT(aOut >>= aMixedOut);
@@ -1243,7 +1491,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyJsonFragment_roundTrip)
     CPPUNIT_ASSERT_EQUAL(u"a"_ustr, s01);
 
     // Quoted numeric string stays a string through the envelope.
-    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, jsonResultToAny(R"({"id":"t","status":"ok","result":"42"})", aOut, sErr));
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, jsonResultToAny(okReply(u"t"_ustr, u"42"_ustr), aOut, sErr));
     OUString sQuoted;
     CPPUNIT_ASSERT(aOut >>= sQuoted);
     CPPUNIT_ASSERT_EQUAL(u"42"_ustr, sQuoted);
@@ -1392,7 +1640,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_replyIdKeptAfterDeepMemberBeforeIt)
 CPPUNIT_TEST_FIXTURE(Test, test_completeFinishesWhenIdFollowsBadMember)
 {
     uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=sorted"_ustr, {}) >>= xVol);
+    CPPUNIT_ASSERT(mxPy->getPy(cellA1(), u"result=sorted"_ustr, {}) >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol->addResultListener(xLis);
     const OUString sId = takeEmittedId();

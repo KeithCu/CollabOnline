@@ -13,25 +13,29 @@
 
 #include "volatile.hxx"
 
+#include <com/sun/star/table/CellAddress.hpp>
 #include <cpo/uno/Any.hxx>
 #include <cpo/uno/Sequence.hxx>
 #include <rtl/ref.hxx>
-#include <rtl/ustring.hxx>
 #include <sal/types.h>
 
-#include <string>
 #include <string_view>
 
 namespace co::pythoncompute
 {
-/** Returns the volatile for these params: the cached one, or a new pending one whose request
- *  is queued for the kit (pythoncompute_take_requests). Caller must hold no lock but Solar. */
-rtl::Reference<PythonComputeVolatileResult>
-startCompute(const OUString& sCode, const cpo::uno::Sequence<cpo::uno::Any>& aData);
+/** Per-request overhead added to code and data in hand-off and held budgets, not against
+ *  max_payload_bytes. Covers at least what coolwsd adds: meta part, multipart framing, and id.
+ *  This bounds many tiny requests too. */
+constexpr sal_Int64 kRequestOverheadBytes = 1024;
 
-/** keyJson (built with the "_" id placeholder) with idKey as its id, without serializing
- *  the request again. */
-SAL_DLLPUBLIC_EXPORT std::string withRequestId(std::string_view keyJson, std::string_view idKey);
+/** Return the volatile for rCell, sCode, and aData: cached, or pending with a queued request.
+ *  Caller must hold no lock other than SolarMutex. */
+rtl::Reference<PythonComputeVolatileResult>
+startCompute(const css::table::CellAddress& rCell, std::u16string_view sCode,
+             const cpo::uno::Sequence<cpo::uno::Any>& aData);
+
+/** Mark pVol's cache entry to rerun on the next recalc when nSheet < 0 or matches its sheet. */
+void invalidateForHardRecalc(const PythonComputeVolatileResult* pVol, sal_Int16 nSheet);
 } // namespace co::pythoncompute
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

@@ -617,9 +617,6 @@ public:
     /// Close the dialogs opened during a load.
     void closeLoadDialogs();
 
-    /// The loaded, connected, non-closing sessions that can carry =PY() requests to coolwsd.
-    std::vector<std::shared_ptr<ChildSession>> findLivePythonComputeSessions() const;
-
     LogUiCmd& getLogUiCmd() { return logUiCmd; }
 
     /// Get a thread-pool to perform an operation in

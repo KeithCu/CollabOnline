@@ -500,16 +500,25 @@ private:
 };
 } // namespace
 
-OUString co::pythoncompute::anyToJsonFragment(const cpo::uno::Any& aValue)
+std::string co::pythoncompute::buildDataJson(const cpo::uno::Sequence<cpo::uno::Any>& aData)
 {
-    // JsonWriter always builds an object document. Wrap as {"_": VALUE} then strip.
+    if (!aData.hasElements())
+        return std::string();
+
+    // JsonWriter emits objects only. Wrap as {"_": VALUE} and strip the wrapper.
     tools::JsonWriter aWriter;
-    writeAnyValue(aWriter, aValue, "_");
-    const std::string aDoc = aWriter.finishAndGetAsStdString();
+    if (aData.getLength() == 1)
+        writeAnyValue(aWriter, aData[0], "_");
+    else
+    {
+        auto aArr = aWriter.startArray("_");
+        writeSequenceElements(aWriter, aData);
+    }
+    std::string aDoc = aWriter.finishAndGetAsStdString();
     const std::string_view s(aDoc);
     const size_t nColon = s.find(':');
     if (nColon == std::string_view::npos || s.size() < 3)
-        return u"null"_ustr;
+        return "null";
     size_t nStart = nColon + 1;
     while (nStart < s.size() && s[nStart] == ' ')
         ++nStart;
@@ -518,25 +527,9 @@ OUString co::pythoncompute::anyToJsonFragment(const cpo::uno::Any& aValue)
         --nEnd;
     while (nEnd > nStart && s[nEnd - 1] == ' ')
         --nEnd;
-    return OUString::fromUtf8(s.substr(nStart, nEnd - nStart));
-}
-
-std::string co::pythoncompute::buildExecuteRequestJson(
-    const OUString& sRequestId, const OUString& sCode,
-    const cpo::uno::Sequence<cpo::uno::Any>& aData)
-{
-    tools::JsonWriter aWriter;
-    aWriter.put("id", sRequestId);
-    aWriter.put("code", sCode);
-    aWriter.put("mode", std::string_view("isolated"));
-    if (aData.getLength() == 1)
-        writeAnyValue(aWriter, aData[0], "data");
-    else if (aData.getLength() > 1)
-    {
-        auto aArr = aWriter.startArray("data");
-        writeSequenceElements(aWriter, aData);
-    }
-    return aWriter.finishAndGetAsStdString();
+    aDoc.erase(nEnd);
+    aDoc.erase(0, nStart);
+    return aDoc;
 }
 
 co::pythoncompute::ResultKind co::pythoncompute::jsonResultToAny(std::string_view jsonUtf8,

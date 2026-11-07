@@ -49,7 +49,8 @@ namespace COOLProtocol
         "zstdvectorthumbnail:",
         "windowpaint:",
         "urp:",
-        "remotedoccommandresult:"
+        "remotedoccommandresult:",
+        "pythoncompute:"
     };
 
     static inline bool isMessageOfType(const char* message, const std::string& type, size_t length)

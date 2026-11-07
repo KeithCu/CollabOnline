@@ -22,14 +22,11 @@
 #include <vcl/scheduler.hxx>
 #include <vcl/svapp.hxx>
 
-#include <boost/property_tree/json_parser.hpp>
-#include <boost/property_tree/ptree.hpp>
-
 #include <memory>
-#include <sstream>
 #include <stdlib.h>
 #include <string>
 #include <string_view>
+#include <vector>
 
 class PythonComputeTest : public ScUcalcTestBase
 {
@@ -37,40 +34,55 @@ class PythonComputeTest : public ScUcalcTestBase
 
 namespace
 {
-int countRequest(void* pUserData, const char* pJson, int32_t nLen)
+int countRequest(void* pUserData, const pythoncompute_request* pRequest)
 {
     // The kit's callback writes a socket: never under Solar. (An assert would be swallowed
     // by take_requests; refusing makes the emit count fail instead.)
     if (Application::GetSolarMutex().IsCurrentThread())
         return 0;
-    auto* pLast = static_cast<std::string*>(pUserData);
-    pLast->assign(pJson, nLen);
+    auto* pId = static_cast<std::string*>(pUserData);
+    pId->assign(pRequest->id, pRequest->idLen);
     return 1;
 }
 
-/// Takes the queued requests as the kit does and returns how many there were. rLast gets the
-/// last one.
+// Take queued requests as the kit does, storing the last id in rLast and returning the count.
 int takeRequests(std::string& rLast)
 {
     SolarMutexReleaser aReleaser; // take_requests must run without Solar
     return pythoncompute_take_requests(countRequest, &rLast);
 }
 
-/// The "id" of a request, read with a real JSON parser.
-std::string requestId(const std::string& rJson)
+struct QueuedRequest
 {
-    std::stringstream aStream(rJson);
-    boost::property_tree::ptree aTree;
-    boost::property_tree::read_json(aStream, aTree);
-    return aTree.get<std::string>("id");
+    std::string id;
+    std::string code;
+};
+
+int collectRequests(void* pUserData, const pythoncompute_request* pRequest)
+{
+    if (Application::GetSolarMutex().IsCurrentThread())
+        return 0;
+    auto* pOut = static_cast<std::vector<QueuedRequest>*>(pUserData);
+    pOut->push_back(QueuedRequest{ std::string(pRequest->id, pRequest->idLen),
+                                   std::string(pRequest->code, pRequest->codeLen) });
+    return 1;
+}
+
+// Take all queued requests as the kit does.
+std::vector<QueuedRequest> takeAllRequests()
+{
+    std::vector<QueuedRequest> aReqs;
+    SolarMutexReleaser aReleaser;
+    pythoncompute_take_requests(collectRequests, &aReqs);
+    return aReqs;
 }
 
 /// Takes the one queued request and returns its id. Fails if not exactly one is queued.
 std::string takeOneRequestId()
 {
-    std::string aLast;
-    CPPUNIT_ASSERT_EQUAL(1, takeRequests(aLast));
-    return requestId(aLast);
+    std::string aId;
+    CPPUNIT_ASSERT_EQUAL(1, takeRequests(aId));
+    return aId;
 }
 
 /// Hands rReply to the add-in, as the kit does with a result from coolwsd.
@@ -80,15 +92,18 @@ void complete(const OString& rReply)
     CPPUNIT_ASSERT_EQUAL(1, pythoncompute_complete(rReply.getStr(), rReply.getLength()));
 }
 
-/// Takes the one queued request and answers it with fResult as an ok result.
-void completeOk(double fResult)
+// Answer request sId with fResult as an ok result.
+void completeOkId(std::string_view sId, double fResult)
 {
     tools::JsonWriter aWriter;
-    aWriter.put("id", takeOneRequestId());
+    aWriter.put("id", sId);
     aWriter.put("status", "ok");
     aWriter.put("result", fResult);
     complete(aWriter.finishAndGetAsOString());
 }
+
+// Take the one queued request and answer it with fResult as an ok result.
+void completeOk(double fResult) { completeOkId(takeOneRequestId(), fResult); }
 
 /// Takes the one queued request and answers it with the text sResult as an ok result.
 void completeOk(std::string_view sResult)
@@ -128,11 +143,10 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorNoStorm)
     ResetAddIn aReset;
 
     // Take the queued requests, as the kit does.
-    std::string aLast;
-    int nEmits = takeRequests(aLast);
+    std::string aId;
+    int nEmits = takeRequests(aId);
     // CalcAll interpreted A1 once; its one =PY() call queued one request.
     CPPUNIT_ASSERT_EQUAL(1, nEmits);
-    const std::string aId = requestId(aLast);
     CPPUNIT_ASSERT(aId.starts_with("py-"));
 
     // Answer with a transient error, as coolwsd does for its own errors (transport, timeout).
@@ -148,7 +162,7 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorNoStorm)
     {
         Scheduler::ProcessEventsToIdle();
         m_pDoc->CalcAll();
-        nEmits += takeRequests(aLast);
+        nEmits += takeRequests(aId);
     }
     // Still 1: a transient error is cached, and the same code is not sent again until the retry
     // window (kRetryAfterMs in bridge.cxx) is over. Each CalcAll interpreted A1, but getPy()
@@ -160,7 +174,7 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorNoStorm)
     // Control: once the window is over, the next CalcAll sends the request again.
     pythoncompute_set_retry_ms_for_tests(0);
     m_pDoc->CalcAll();
-    nEmits += takeRequests(aLast);
+    nEmits += takeRequests(aId);
     CPPUNIT_ASSERT_EQUAL(2, nEmits);
 
     m_pDoc->DeleteTab(0);
@@ -251,6 +265,22 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeBusyTwoCalls)
     Scheduler::ProcessEventsToIdle();
     m_pDoc->CalcAll();
     CPPUNIT_ASSERT_EQUAL(3.0, m_pDoc->GetValue(aA1));
+
+    // Recalculating again should keep both cached calls in A1 without resending.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(3.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
+
+    // Two identical calls in one cell should share one request.
+    const ScAddress aA2(0, 1, 0);
+    m_pDoc->SetString(aA2, u"=PY(\"result=5\")+PY(\"result=5\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aA2));
+    completeOk(5);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(10.0, m_pDoc->GetValue(aA2));
+    CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
 
     m_pDoc->DeleteTab(0);
 }
@@ -394,6 +424,171 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeListInSum)
 
     CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(aA1));
     CPPUNIT_ASSERT_EQUAL(5.0, m_pDoc->GetValue(aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Cell position cache key and hard recalc
+
+// Two cells with identical =PY() formulas should get separate requests and results.
+// Shifting them to new cells should miss the cache and send fresh requests.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeCellPositionCacheKey)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aA2(0, 1, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"import random; result=random.random()\")"_ustr);
+    m_pDoc->SetString(aA2, u"=PY(\"import random; result=random.random()\")"_ustr);
+    m_pDoc->CalcAll();
+
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aA2));
+
+    const std::vector<QueuedRequest> aReqs = takeAllRequests();
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aReqs.size());
+    CPPUNIT_ASSERT(aReqs[0].id != aReqs[1].id);
+
+    // Recalculation walks column A top to bottom: A1 first, then A2.
+    completeOkId(aReqs[0].id, 11.0);
+    completeOkId(aReqs[1].id, 22.0);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+
+    CPPUNIT_ASSERT_EQUAL(11.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(22.0, m_pDoc->GetValue(aA2));
+
+    // Normal recalculation should keep both cached results.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
+    CPPUNIT_ASSERT_EQUAL(11.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(22.0, m_pDoc->GetValue(aA2));
+
+    // Insert column A to shift the formulas to B1 and B2.
+    CPPUNIT_ASSERT(m_pDoc->InsertCol(ScRange(0, 0, 0, 0, m_pDoc->MaxRow(), 0)));
+    m_pDoc->CalcAll();
+    const ScAddress aB1(1, 0, 0);
+    const ScAddress aB2(1, 1, 0);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aB1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aB2));
+
+    const std::vector<QueuedRequest> aMovedReqs = takeAllRequests();
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aMovedReqs.size());
+    // B1 first, then B2.
+    completeOkId(aMovedReqs[0].id, 33.0);
+    completeOkId(aMovedReqs[1].id, 44.0);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+
+    CPPUNIT_ASSERT_EQUAL(33.0, m_pDoc->GetValue(aB1));
+    CPPUNIT_ASSERT_EQUAL(44.0, m_pDoc->GetValue(aB2));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Hard recalculating one sheet should rerun only that sheet's =PY() cells.
+// Full hard recalculation should rerun all sheets, while normal recalculation keeps cache hits.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeHardRecalc)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+    m_pDoc->InsertTab(1, u"Sheet2"_ustr);
+    const ScAddress aSheet1A1(0, 0, 0);
+    const ScAddress aSheet2A1(0, 0, 1);
+    m_pDoc->SetString(aSheet1A1, u"=PY(\"result=s1\")"_ustr);
+    m_pDoc->SetString(aSheet2A1, u"=PY(\"result=s2\")"_ustr);
+    m_pDoc->CalcAll();
+
+    const std::vector<QueuedRequest> aInitReqs = takeAllRequests();
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aInitReqs.size());
+    for (const QueuedRequest& rReq : aInitReqs)
+        completeOkId(rReq.id, rReq.code == "result=s1" ? 10.0 : 20.0);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(10.0, m_pDoc->GetValue(aSheet1A1));
+    CPPUNIT_ASSERT_EQUAL(20.0, m_pDoc->GetValue(aSheet2A1));
+
+    // Normal recalculation should keep both cached results.
+    m_pDoc->CalcAll();
+    m_xDocShell->DoRecalc(false);
+    CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
+    CPPUNIT_ASSERT_EQUAL(10.0, m_pDoc->GetValue(aSheet1A1));
+    CPPUNIT_ASSERT_EQUAL(20.0, m_pDoc->GetValue(aSheet2A1));
+
+    // Hard-recalculating Sheet2 should rerun only Sheet2.A1.
+    CPPUNIT_ASSERT(m_xDocShell->DoHardRecalcSheet(1).has_value());
+    const std::vector<QueuedRequest> aSheet2Reqs = takeAllRequests();
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aSheet2Reqs.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("result=s2"), aSheet2Reqs[0].code);
+
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aSheet2A1));
+    CPPUNIT_ASSERT_EQUAL(10.0, m_pDoc->GetValue(aSheet1A1));
+    // A follow-up recalculation should still keep Sheet1.A1 cached.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
+
+    completeOkId(aSheet2Reqs[0].id, 25.0);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(10.0, m_pDoc->GetValue(aSheet1A1));
+    CPPUNIT_ASSERT_EQUAL(25.0, m_pDoc->GetValue(aSheet2A1));
+
+    // Full hard recalculation should rerun both sheets.
+    CPPUNIT_ASSERT(m_xDocShell->DoHardRecalc().has_value());
+    const std::vector<QueuedRequest> aAllReqs = takeAllRequests();
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aAllReqs.size());
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aSheet1A1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aSheet2A1));
+
+    for (const QueuedRequest& rReq : aAllReqs)
+        completeOkId(rReq.id, rReq.code == "result=s1" ? 100.0 : 200.0);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(100.0, m_pDoc->GetValue(aSheet1A1));
+    CPPUNIT_ASSERT_EQUAL(200.0, m_pDoc->GetValue(aSheet2A1));
+
+    m_pDoc->DeleteTab(1);
+    m_pDoc->DeleteTab(0);
+}
+
+// Hard recalculation while a =PY() request is in flight should not send a duplicate.
+// Once the first reply arrives, the cell should rerun and take the fresh result.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeHardRecalcWhilePending)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    m_pDoc->CalcAll();
+    const std::string aFirstId = takeOneRequestId();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aA1));
+
+    // Hard recalculation while waiting should queue no extra request.
+    CPPUNIT_ASSERT(m_xDocShell->DoHardRecalc().has_value());
+    CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
+
+    // Complete the first request. Recalculating should then queue the rerun.
+    completeOkId(aFirstId, 1.0);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+    const std::string aSecondId = takeOneRequestId();
+    CPPUNIT_ASSERT(aFirstId != aSecondId);
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aA1));
+
+    completeOkId(aSecondId, 2.0);
+    Scheduler::ProcessEventsToIdle();
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
 
     m_pDoc->DeleteTab(0);
 }

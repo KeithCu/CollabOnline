@@ -42,21 +42,25 @@ ScaPythonComputeAddIn::ScaPythonComputeAddIn()
 
 ScaPythonComputeAddIn::~ScaPythonComputeAddIn() = default;
 
-cpo::uno::Any ScaPythonComputeAddIn::getPy(const OUString& aCode,
+cpo::uno::Any ScaPythonComputeAddIn::getPy(const css::table::CellAddress& rCallerCell,
+                                           const OUString& aCode,
                                            const cpo::uno::Sequence<cpo::uno::Any>& aData)
 {
     // Calc calls add-ins with SolarMutex held; the bridge state relies on it.
     DBG_TESTSOLARMUTEX();
     if (aCode.isEmpty())
-        throw lang::IllegalArgumentException(u"PY() requires non-empty code"_ustr, getXWeak(), 0);
-    SAL_INFO("scaddins.pythoncompute",
-             "getPy codeLen=" << aCode.getLength() << " dataArity=" << aData.getLength());
+        throw lang::IllegalArgumentException(u"PY() requires non-empty code"_ustr, getXWeak(), 1);
+    SAL_INFO("scaddins.pythoncompute", "getPy cell=(" << rCallerCell.Sheet << ','
+                                                      << rCallerCell.Column << ','
+                                                      << rCallerCell.Row << ") codeLen="
+                                                      << aCode.getLength()
+                                                      << " dataArity=" << aData.getLength());
     // Exception boundary: the IllegalArgumentException above is the only one that reaches
     // Calc; anything from startCompute (bad_alloc, JSON writer) becomes #N/A for this call.
     rtl::Reference<PythonComputeVolatileResult> xVol;
     try
     {
-        xVol = startCompute(aCode, aData);
+        xVol = startCompute(rCallerCell, aCode, aData);
     }
     catch (...)
     {
@@ -69,10 +73,11 @@ cpo::uno::Any ScaPythonComputeAddIn::getPy(const OUString& aCode,
     return aRet;
 }
 
-cpo::uno::Any ScaPythonComputeAddIn::getPython(const OUString& aCode,
+cpo::uno::Any ScaPythonComputeAddIn::getPython(const css::table::CellAddress& rCallerCell,
+                                               const OUString& aCode,
                                                const cpo::uno::Sequence<cpo::uno::Any>& aData)
 {
-    return getPy(aCode, aData);
+    return getPy(rCallerCell, aCode, aData);
 }
 
 OUString ScaPythonComputeAddIn::getServiceName() { return MY_SERVICE; }
@@ -130,9 +135,9 @@ OUString ScaPythonComputeAddIn::getDisplayArgumentName(const OUString& aProgramm
         return {};
     switch (nArgument)
     {
-        case 0:
-            return u"code"_ustr;
         case 1:
+            return u"code"_ustr;
+        case 2:
             return u"data"_ustr;
         default:
             return {};
@@ -146,9 +151,9 @@ OUString ScaPythonComputeAddIn::getArgumentDescription(const OUString& aProgramm
         return {};
     switch (nArgument)
     {
-        case 0:
-            return u"Python source. Assign the return value to result."_ustr;
         case 1:
+            return u"Python source. Assign the return value to result."_ustr;
+        case 2:
             return u"Optional cell range(s) injected as data."_ustr;
         default:
             return {};

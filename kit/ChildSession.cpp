@@ -1616,7 +1616,8 @@ bool ChildSession::loadDocument(const StringVector& tokens)
                                               << getUserNameAnonym() << "] in session: [" << getId()
                                               << "], template: [" << getDocTemplate() << ']');
 
-    // Requests queued by the on-load recalc (or while no view was live) go out now.
+    // Send requests queued during on-load recalc. drain() skips only active loads and
+    // background save processes.
     try
     {
         if (getLOKitDocument()->getDocumentType() == COKitDocumentType::SPREADSHEET)

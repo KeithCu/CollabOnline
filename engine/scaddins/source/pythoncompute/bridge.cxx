@@ -19,16 +19,17 @@
 #include <rtl/string.hxx>
 #include <rtl/ustring.hxx>
 #include <sal/log.hxx>
+#include <tools/link.hxx>
 #include <unotools/weakref.hxx>
 #include <vcl/svapp.hxx>
 
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <list>
 #include <limits>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -39,6 +40,22 @@ using namespace css;
 using namespace cpo;
 using namespace co::pythoncompute;
 
+// The kit mirrors this struct as ComputeRequest in Online's kit/PythonComputeEmitter.cpp.
+static_assert(sizeof(pythoncompute_request) == 6 * sizeof(const char*),
+              "pythoncompute_request must match ComputeRequest in the kit");
+static_assert(offsetof(pythoncompute_request, id) == 0,
+              "pythoncompute_request::id must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, idLen) == 1 * sizeof(const char*),
+              "pythoncompute_request::idLen must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, code) == 2 * sizeof(const char*),
+              "pythoncompute_request::code must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, codeLen) == 3 * sizeof(const char*),
+              "pythoncompute_request::codeLen must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, data) == 4 * sizeof(const char*),
+              "pythoncompute_request::data must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, dataLen) == 5 * sizeof(const char*),
+              "pythoncompute_request::dataLen must match the kit's ComputeRequest");
+
 namespace
 {
 using Clock = std::chrono::steady_clock;
@@ -47,16 +64,13 @@ using VolRef = rtl::Reference<PythonComputeVolatileResult>;
 // Minimum time a transient error stays shown before a recalc may resend the request.
 // Avoids a finish -> modified -> recalc -> request storm.
 constexpr sal_Int32 kRetryAfterMs = 30000;
-/** Limits in units of max_payload_bytes, so they scale with the one admin setting.
- *  Hand-off: the kit is handed requests while those it holds (sent to coolwsd, no result yet)
- *  total at most this much; the rest wait here, #BUSY!, and go as results free room. This
- *  bounds coolwsd's per-document queue, and nothing fails because of it. The first request
- *  always goes, so one at the payload cap is never stuck. */
+// Hand-off budget in units of max_payload_bytes, counting code, data, and overhead per request.
+// Excess requests wait as #BUSY! without failing and drain as results arrive. The first
+// request always goes.
 constexpr sal_Int64 kHandedOffPayloads = 16;
-/** Held: all request JSON of pending cells, waiting or handed off. Only a backstop for kit
- *  memory, e.g. inputs that change faster than the service answers: past it a new request
- *  is a transient error (retried after kRetryAfterMs). The only pending request is never
- *  refused. At least kMinHeldBytes, so a small max_payload_bytes cannot fail a big sheet. */
+// Kit memory backstop (units of max_payload_bytes, floored at kMinHeldBytes) for all pending
+// requests, waiting or handed off. Past it, new requests return a transient error (retried
+// after kRetryAfterMs). The sole pending request is never refused.
 constexpr sal_Int64 kHeldPayloads = 4 * kHandedOffPayloads;
 constexpr sal_Int64 kMinHeldBytes = sal_Int64(1) << 30;
 /** Default for security.python_compute.max_payload_bytes; the kit passes the real value. */
@@ -68,25 +82,35 @@ struct CacheEntry
     {
         Pending,
         Ok,
-        Error
+        Error,
+        Rerun
     };
     unotools::WeakReference<PythonComputeVolatileResult> xVolatile;
     State eState = State::Pending;
+    sal_Int16 nSheet = -1;
+    bool bRerunWhenDone = false;
     Clock::time_point aErrorAt; ///< when the transient error came; retry after nRetryAfterMs
+};
+
+struct DeferredNotify
+{
+    VolRef xVolatile;
+    sal_uInt64 nGeneration = 0;
 };
 
 struct PendingEntry
 {
     VolRef xVolatile;
     std::string cacheKey;
-    sal_Int64 nBytes = 0; ///< request JSON size
+    sal_Int64 nBytes = 0; ///< code and data bytes plus kRequestOverheadBytes
     bool bHandedOff = false; ///< the kit holds it (counted in nHandedOffBytes)
 };
 
 struct OutItem
 {
     OUString idKey;
-    std::string json;
+    std::string code; // UTF-8
+    std::string data; // JSON, empty when call has no data
 };
 
 /** All AddIn state. Guarded by SolarMutex only. Heap allocated and never deleted, so no UNO
@@ -94,8 +118,10 @@ struct OutItem
 struct BridgeState
 {
     std::unordered_map<OUString, PendingEntry> aPending; // key: request id
-    std::unordered_map<std::string, CacheEntry> aCache; // key: SHA-256 of code+data
+    std::unordered_map<std::string, CacheEntry> aCache; // key: SHA-256 of cell+code+data
     std::list<OutItem> aOutbox; // not yet handed to the kit; a list so requeueing cannot throw
+    std::vector<DeferredNotify> aDeferredNotify;
+    ImplSVEvent* pDeferredNotifyEvent = nullptr;
     pythoncompute_wakeup_fn pWakeup = nullptr;
     size_t nPruneAt = 1; ///< cache size of the next prune (doubles: amortized O(1))
     sal_uInt64 nRequestSeq = 0;
@@ -120,11 +146,54 @@ sal_Int64 payloadBudget(const BridgeState& s, sal_Int64 nPayloads)
     return s.nMaxPayloadBytes * nPayloads;
 }
 
-/** Cache key: hash of the request JSON with a fixed id, so only 64 bytes stay per entry. */
-std::string makeCacheKey(const std::string& rKeyJson)
+// Hash fixed-width rCell coordinates, code, NUL, and dataJson with SHA-256 to keep each entry at
+// 64 bytes. The fixed-width prefix cannot run into code bytes. JSON contains no NUL, letting the
+// NUL byte split code from data.
+std::string makeCacheKey(const css::table::CellAddress& rCell, std::string_view code,
+                         std::string_view dataJson)
 {
-    return comphelper::hashToString(comphelper::Hash::calculateHash(
-        rKeyJson.data(), rKeyJson.size(), comphelper::HashType::SHA256));
+    comphelper::Hash aHash(comphelper::HashType::SHA256);
+    const sal_Int32 aCoords[3] = { rCell.Sheet, rCell.Column, rCell.Row };
+    aHash.update(aCoords, sizeof(aCoords));
+    aHash.update(code.data(), code.size());
+    aHash.update("", 1);
+    aHash.update(dataJson.data(), dataJson.size());
+    return comphelper::hashToString(aHash.finalize());
+}
+
+void notifyDeferred(void*, void*)
+{
+    SolarMutexGuard aSolar;
+    BridgeState& s = state();
+    s.pDeferredNotifyEvent = nullptr;
+    std::vector<DeferredNotify> aNotify;
+    aNotify.swap(s.aDeferredNotify);
+    for (const DeferredNotify& rItem : aNotify)
+    {
+        if (!rItem.xVolatile.is())
+            continue;
+        try
+        {
+            rItem.xVolatile->notifyIfGeneration(rItem.nGeneration);
+        }
+        catch (...)
+        {
+            SAL_WARN("scaddins.pythoncompute", "notifyDeferred: exception");
+        }
+    }
+}
+
+// Append a slot to aDeferredNotify and post one user event. Return nullptr if VCL cannot post
+// user events, including during shutdown.
+DeferredNotify* queueDeferredNotifySlot(BridgeState& s, const VolRef& xVol)
+{
+    if (!s.pDeferredNotifyEvent)
+        s.pDeferredNotifyEvent
+            = Application::PostUserEvent(LINK_NONMEMBER(nullptr, notifyDeferred));
+    if (!s.pDeferredNotifyEvent)
+        return nullptr;
+    s.aDeferredNotify.push_back(DeferredNotify{ xVol, 0 });
+    return &s.aDeferredNotify.back();
 }
 
 void finishQuietly(const VolRef& xVol, const cpo::uno::Any& rValue)
@@ -148,7 +217,12 @@ void markCacheEntry(BridgeState& s, const std::string& cacheKey, bool bTransient
     auto it = s.aCache.find(cacheKey);
     if (it == s.aCache.end())
         return;
-    if (bTransient)
+    if (it->second.bRerunWhenDone)
+    {
+        it->second.bRerunWhenDone = false;
+        it->second.eState = CacheEntry::State::Rerun;
+    }
+    else if (bTransient)
     {
         it->second.eState = CacheEntry::State::Error;
         it->second.aErrorAt = Clock::now();
@@ -195,24 +269,38 @@ void pruneCache(BridgeState& s)
     s.nPruneAt = std::max<size_t>(1, 2 * s.aCache.size());
 }
 
-/** A volatile that is already finished with rValue and cached as eState. */
-VolRef finishedResult(BridgeState& s, const std::string& cacheKey, const cpo::uno::Any& rValue,
+// Create or reuse a volatile finished with rValue and cache it as eState.
+// Defer listener notification on reused xReuseVol to avoid re-entering Calc during interpret.
+VolRef finishedResult(BridgeState& s, const std::string& cacheKey, sal_Int16 nSheet,
+                      const VolRef& xReuseVol, const cpo::uno::Any& rValue,
                       CacheEntry::State eState)
 {
-    VolRef xVol(new PythonComputeVolatileResult);
-    xVol->finish(rValue); // no listener yet: cannot re-enter
-    pruneCache(s);
+    VolRef xVol = xReuseVol;
+    if (xVol.is())
+    {
+        DeferredNotify* pSlot = queueDeferredNotifySlot(s, xVol);
+        const sal_uInt64 nGen = xVol->finishDeferred(rValue);
+        if (pSlot)
+            pSlot->nGeneration = nGen;
+    }
+    else
+    {
+        xVol = new PythonComputeVolatileResult(cacheKey);
+        xVol->finish(rValue); // no listener yet: cannot re-enter
+        pruneCache(s);
+    }
     CacheEntry& e = s.aCache[cacheKey];
     e = CacheEntry();
     e.xVolatile = xVol.get();
     e.eState = eState;
+    e.nSheet = nSheet;
     e.aErrorAt = Clock::now();
     return xVol;
 }
 
-/** Ask the kit to drain the outbox. Not coalesced: a drain may end without taking (a load
- *  is ongoing, no live view), and a flag would then drop every later wakeup. If the kit
- *  poll is not running, the kit drains after load instead. */
+// Ask the kit to drain the outbox. Never coalesce wakeups: a drain during load or background
+// save takes nothing and a flag would drop later wakeups. Without a poll, the kit drains after
+// load.
 void wake(BridgeState& s)
 {
     if (!s.pWakeup || s.aOutbox.empty())
@@ -256,10 +344,12 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_re
         const sal_Int64 nBudget = payloadBudget(s, kHandedOffPayloads);
         while (!s.aOutbox.empty())
         {
-            const sal_Int64 nSize = static_cast<sal_Int64>(s.aOutbox.front().json.size());
+            const OutItem& rItem = s.aOutbox.front();
+            const sal_Int64 nSize = static_cast<sal_Int64>(rItem.code.size() + rItem.data.size())
+                                    + kRequestOverheadBytes;
             if (s.nHandedOffBytes > 0 && nSize > nBudget - s.nHandedOffBytes)
                 break;
-            auto it = s.aPending.find(s.aOutbox.front().idKey);
+            auto it = s.aPending.find(rItem.idKey);
             if (it != s.aPending.end())
             {
                 it->second.bHandedOff = true;
@@ -278,7 +368,17 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_re
         int nOk = 0;
         try
         {
-            nOk = fn(userdata, itRest->json.data(), static_cast<int32_t>(itRest->json.size()));
+            const OString aId = itRest->idKey.toUtf8();
+            const pythoncompute_request aRequest{
+                aId.getStr(),
+                aId.getLength(),
+                itRest->code.data(),
+                static_cast<int32_t>(itRest->code.size()),
+                itRest->data.empty() ? nullptr : itRest->data.data(),
+                static_cast<int32_t>(itRest->data.size()),
+            };
+            assert(aRequest.idLen >= 0 && aRequest.codeLen >= 0 && aRequest.dataLen >= 0);
+            nOk = fn(userdata, &aRequest);
         }
         catch (...)
         {
@@ -381,6 +481,12 @@ extern "C" SAL_DLLPUBLIC_EXPORT void pythoncompute_reset_for_tests()
     std::vector<VolRef> aToFinish;
     for (auto& e : s.aPending)
         aToFinish.push_back(std::move(e.second.xVolatile));
+    if (s.pDeferredNotifyEvent)
+    {
+        Application::RemoveUserEvent(s.pDeferredNotifyEvent);
+        s.pDeferredNotifyEvent = nullptr;
+    }
+    s.aDeferredNotify.clear();
     s.aPending.clear();
     s.aCache.clear();
     s.aOutbox.clear();
@@ -415,89 +521,128 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_queued_count_for_tests()
 
 namespace co::pythoncompute
 {
-std::string withRequestId(std::string_view keyJson, std::string_view idKey)
+void invalidateForHardRecalc(const PythonComputeVolatileResult* pVol, sal_Int16 nSheet)
 {
-    // buildExecuteRequestJson writes "id" first, so the first "_" string is its value.
-    static constexpr std::string_view aPlaceholder = "\"_\"";
-    const size_t nPos = keyJson.find(aPlaceholder);
-    if (nPos == std::string_view::npos || keyJson.substr(0, nPos).find("\"id\"") == std::string_view::npos)
-        throw std::logic_error("pythoncompute: request JSON without the id placeholder");
-    std::string aOut;
-    aOut.reserve(keyJson.size() + idKey.size());
-    aOut.append(keyJson.substr(0, nPos + 1));
-    aOut.append(idKey);
-    aOut.append(keyJson.substr(nPos + aPlaceholder.size() - 1));
-    return aOut;
+    SolarMutexGuard aSolar;
+    BridgeState& s = state();
+    auto it = s.aCache.find(pVol->cacheKey());
+    if (it == s.aCache.end())
+        return;
+    // Ignore a superseded volatile whose key now belongs to a newer entry.
+    if (it->second.xVolatile.get().get() != pVol)
+        return;
+    if (nSheet >= 0 && it->second.nSheet != nSheet)
+        return;
+    if (it->second.eState == CacheEntry::State::Pending)
+        it->second.bRerunWhenDone = true;
+    else
+        it->second.eState = CacheEntry::State::Rerun;
 }
 
-VolRef startCompute(const OUString& sCode, const cpo::uno::Sequence<cpo::uno::Any>& aData)
+VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sCode,
+                    const cpo::uno::Sequence<cpo::uno::Any>& aData)
 {
     SolarMutexGuard aSolar;
     BridgeState& s = state();
 
-    const std::string keyJson = buildExecuteRequestJson(u"_"_ustr, sCode, aData);
-    const std::string cacheKey = makeCacheKey(keyJson);
+    std::string code(OUStringToOString(sCode, RTL_TEXTENCODING_UTF8));
+    std::string dataJson = buildDataJson(aData);
+    const std::string cacheKey = makeCacheKey(rCell, code, dataJson);
     const auto now = Clock::now();
 
+    VolRef xReuseVol;
     auto itCache = s.aCache.find(cacheKey);
     if (itCache != s.aCache.end())
     {
         VolRef xVol = itCache->second.xVolatile.get();
-        const bool bRetry
-            = itCache->second.eState == CacheEntry::State::Error
-              && now >= itCache->second.aErrorAt + std::chrono::milliseconds(s.nRetryAfterMs);
-        if (xVol.is() && !bRetry)
-            return xVol; // same params -> same object (AddIn.idl)
-        s.aCache.erase(itCache); // lapsed, or a transient error whose window passed
+        if (xVol.is())
+        {
+            if (itCache->second.eState == CacheEntry::State::Rerun)
+            {
+                xReuseVol = std::move(xVol);
+            }
+            else
+            {
+                const bool bRetry
+                    = itCache->second.eState == CacheEntry::State::Error
+                      && now >= itCache->second.aErrorAt
+                                    + std::chrono::milliseconds(s.nRetryAfterMs);
+                if (!bRetry)
+                    return xVol; // same cell and params -> same object (AddIn.idl)
+                s.aCache.erase(itCache); // transient error whose window passed
+            }
+        }
+        else
+            s.aCache.erase(itCache); // lapsed weak reference
     }
 
     // Only a kit built to broker =PY() with security.python_compute.enable on sets this
     // (before any load); without it (feature off, desktop, mobile, Online built without python
     // compute) a request would stay #BUSY! forever.
     if (!std::getenv("COOL_PYTHON_COMPUTE"))
-        return finishedResult(s, cacheKey, makeFormulaErrorAny(FormulaError::Blocked),
-                              CacheEntry::State::Ok);
+        return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
+                              makeFormulaErrorAny(FormulaError::Blocked), CacheEntry::State::Ok);
 
-    // Size-check the exact bytes that are sent (the real id is longer than "_"). Transient:
-    // the kit may raise the cap after a load-time recalc (non-merged builds).
-    const OUString sId = "py-" + OUString::number(++s.nRequestSeq);
-    std::string json = withRequestId(keyJson, sId.toUtf8());
-    if (static_cast<sal_Int64>(json.size()) > s.nMaxPayloadBytes)
+    // Size-check the code and data bytes, as coolwsd does. Transient: the kit may raise the cap
+    // after a load-time recalc (non-merged builds).
+    const sal_Int64 nBytes = static_cast<sal_Int64>(code.size() + dataJson.size());
+    if (nBytes > s.nMaxPayloadBytes)
     {
-        SAL_INFO("scaddins.pythoncompute", "startCompute: request " << json.size()
-                                               << " bytes over max_payload_bytes");
-        return finishedResult(s, cacheKey, makeFormulaErrorAny(FormulaError::NoValue),
-                              CacheEntry::State::Error);
+        SAL_INFO("scaddins.pythoncompute",
+                 "startCompute: request " << nBytes << " bytes over max_payload_bytes");
+        return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
+                              makeFormulaErrorAny(FormulaError::NoValue), CacheEntry::State::Error);
     }
 
-    const sal_Int64 nBytes = static_cast<sal_Int64>(json.size());
+    const sal_Int64 nHeldBytes = nBytes + kRequestOverheadBytes;
     const sal_Int64 nHeldCap = std::max(s.nMinHeldBytes, payloadBudget(s, kHeldPayloads));
-    if (!s.aPending.empty() && nBytes > nHeldCap - s.nHeldBytes)
+    if (!s.aPending.empty() && nHeldBytes > nHeldCap - s.nHeldBytes)
     {
         SAL_WARN("scaddins.pythoncompute", "startCompute: " << s.nHeldBytes
                                                << " request bytes held; refused");
-        return finishedResult(s, cacheKey, makeFormulaErrorAny(FormulaError::NotAvailable),
+        return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
+                              makeFormulaErrorAny(FormulaError::NotAvailable),
                               CacheEntry::State::Error);
     }
 
-    VolRef xVol(new PythonComputeVolatileResult);
+    const bool bReusing = xReuseVol.is();
+    VolRef xVol
+        = bReusing ? std::move(xReuseVol) : VolRef(new PythonComputeVolatileResult(cacheKey));
+    const OUString sId = "py-" + OUString::number(++s.nRequestSeq);
 
     // Publish cache and pending, then queue last; roll back on any throw.
-    pruneCache(s);
+    if (!bReusing)
+        pruneCache(s);
     try
     {
-        CacheEntry& e = s.aCache[cacheKey];
-        e = CacheEntry();
-        e.xVolatile = xVol.get();
-        s.aPending.emplace(sId, PendingEntry{ xVol, cacheKey, nBytes });
-        s.nHeldBytes += nBytes;
-        s.aOutbox.push_back(OutItem{ sId, std::move(json) });
+        s.aPending.emplace(sId, PendingEntry{ xVol, cacheKey, nHeldBytes });
+        s.nHeldBytes += nHeldBytes;
+        s.aOutbox.push_back(OutItem{ sId, std::move(code), std::move(dataJson) });
+        if (bReusing)
+        {
+            DeferredNotify* pSlot = queueDeferredNotifySlot(s, xVol);
+            CacheEntry& e = s.aCache[cacheKey];
+            e.eState = CacheEntry::State::Pending;
+            e.nSheet = rCell.Sheet;
+            e.bRerunWhenDone = false;
+            const sal_uInt64 nGen = xVol->reopenForRerun();
+            if (pSlot)
+                pSlot->nGeneration = nGen;
+        }
+        else
+        {
+            CacheEntry& e = s.aCache[cacheKey];
+            e = CacheEntry();
+            e.xVolatile = xVol.get();
+            e.nSheet = rCell.Sheet;
+        }
     }
     catch (...)
     {
         if (auto it = s.aPending.find(sId); it != s.aPending.end())
             erasePending(s, it);
-        s.aCache.erase(cacheKey);
+        if (!bReusing)
+            s.aCache.erase(cacheKey);
         throw;
     }
     SAL_INFO("scaddins.pythoncompute", "startCompute: queued id=[" << sId << ']');

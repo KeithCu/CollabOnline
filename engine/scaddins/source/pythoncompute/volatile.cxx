@@ -11,17 +11,20 @@
 
 #include "volatile.hxx"
 #include "anyjson.hxx"
+#include "bridge.hxx"
 
 #include <cppuhelper/supportsservice.hxx>
 #include <sal/log.hxx>
 #include <vcl/svapp.hxx>
 #include <algorithm>
+#include <utility>
 
 using namespace css;
 using namespace cpo;
 using namespace co::pythoncompute;
 
-PythonComputeVolatileResult::PythonComputeVolatileResult()
+PythonComputeVolatileResult::PythonComputeVolatileResult(std::string sCacheKey)
+    : m_sCacheKey(std::move(sCacheKey))
 {
     // Interim value until the result comes: the Busy error, shown as #BUSY!.
     m_aCurrent = makeFormulaErrorAny(FormulaError::Busy);
@@ -41,10 +44,35 @@ void PythonComputeVolatileResult::finish(const cpo::uno::Any& aValue)
     }
     m_bFinished = true;
     m_aCurrent = aValue;
+    ++m_nGeneration;
 
     SAL_INFO("scaddins.pythoncompute",
              "finish: notify under SolarMutexGuard listeners=" << m_aListeners.size());
     notifyListeners(aValue);
+}
+
+sal_uInt64 PythonComputeVolatileResult::reopenForRerun()
+{
+    SolarMutexGuard aGuard;
+    m_bFinished = false;
+    m_aCurrent = makeFormulaErrorAny(FormulaError::Busy);
+    return ++m_nGeneration;
+}
+
+sal_uInt64 PythonComputeVolatileResult::finishDeferred(const cpo::uno::Any& aValue)
+{
+    SolarMutexGuard aGuard;
+    m_bFinished = true;
+    m_aCurrent = aValue;
+    return ++m_nGeneration;
+}
+
+void PythonComputeVolatileResult::notifyIfGeneration(sal_uInt64 nGeneration)
+{
+    SolarMutexGuard aGuard;
+    if (m_nGeneration != nGeneration)
+        return;
+    notifyListeners(m_aCurrent);
 }
 
 void PythonComputeVolatileResult::notifyListeners(const cpo::uno::Any& aValue)
@@ -108,6 +136,11 @@ void PythonComputeVolatileResult::removeResultListener(
                 v.begin(), v.end(),
                 [&](const uno::Reference<sheet::XResultListener>& x) { return x == xListener; }),
             v.end());
+}
+
+void PythonComputeVolatileResult::invalidateForHardRecalc(sal_Int16 nSheet)
+{
+    co::pythoncompute::invalidateForHardRecalc(this, nSheet);
 }
 
 OUString PythonComputeVolatileResult::getImplementationName()
