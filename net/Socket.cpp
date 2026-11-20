@@ -1130,9 +1130,27 @@ void StreamSocket::dumpState(std::ostream& os)
        << '\t' << std::setw(7) << _outBuffer.capacity() << '\t' << " r: " << std::setw(6)
        << bytesRcvd() << "\t w: " << std::setw(6) << bytesSent() << '\t' << clientAddress() << '\t';
     _socketHandler->dumpState(os);
+    // WebSocket buffers hold frames, not HTTP. Keep the first line intact and redact secrets.
+    const bool isHttp = !isWebSocket();
     if (_inBuffer.size() > 0)
-        HexUtil::dumpHex(os, _inBuffer, "\t\tinBuffer:\n", "\t\t");
-    _outBuffer.dumpHex(os, "\t\toutBuffer:\n", "\t\t");
+    {
+        // Redact credential headers and query secrets in inbound traffic.
+        const std::string redactedIn = http::redactRequestForLog(_inBuffer.view(), isHttp);
+        HexUtil::dumpHex(os, redactedIn, "\t\tinBuffer:\n", "\t\t");
+    }
+
+    // Redact the outgoing buffer while logging the real size and offset for diagnostics.
+    // Hex row offsets reflect the redacted copy, whose length may differ from the raw buffer.
+    const std::string_view rawOut = _outBuffer.rawView();
+    if (rawOut.empty())
+        _outBuffer.dumpHex(os, "\t\toutBuffer:\n", "\t\t");
+    else
+    {
+        const std::string redactedOut = http::redactRequestForLog(rawOut, isHttp);
+        os << "\t\toutBuffer:\n\t\tBuffer size: " << _outBuffer.size()
+           << " offset: " << _outBuffer.offset() << '\n';
+        HexUtil::dumpHex(os, redactedOut, "", "\t\t");
+    }
 }
 
 bool StreamSocket::send(const http::Response& response)

@@ -1444,6 +1444,15 @@ class Socket {
 		} else if (textMsg.startsWith('perm:')) {
 			this._onPermMsg(textMsg);
 			return;
+		} else if (textMsg.startsWith('pythonsessionactive:')) {
+			// The document was given a shared =PY() session, so Reset Python Session applies
+			// to it. Documents that never asked for one keep the command hidden.
+			if (!window.enablePythonSession) {
+				window.enablePythonSession = true;
+				if (app.map.menubar) app.map.menubar.refresh();
+				if (app.map.uiManager) app.map.uiManager.refreshNotebookbarLayouts();
+			}
+			return;
 		} else if (textMsg.startsWith('filemode:')) {
 			this._onFileModeMsg(textMsg);
 		} else if (textMsg.startsWith('recovered:')) {
@@ -2977,6 +2986,32 @@ class Socket {
 					:	errorMessages.storage.renamefailed,
 			});
 
+			return true; // caller should exit immediately.
+		} else if (
+			textMsg.startsWith('error:') &&
+			command.errorCmd === 'resetpythonsession'
+		) {
+			let msg: string;
+			if (command.errorKind === 'nosession')
+				msg = _('This document has no shared Python session to reset.');
+			else if (command.errorKind === 'unsupported')
+				msg = _(
+					'The Python compute service set up on this server cannot reset sessions.',
+				);
+			else if (command.errorKind === 'busy')
+				msg = _('A Python session reset is already in progress.');
+			else if (
+				command.errorKind === 'failed' ||
+				command.errorKind === 'readonly'
+			)
+				msg = _(
+					'The Python session could not be reset. The cells were not calculated again.',
+				);
+			else
+				msg = _(
+					'The server sent an unexpected or invalid reply to the Python session reset. The cells were not calculated again.',
+				);
+			this._map.fire('warn', { msg: msg });
 			return true; // caller should exit immediately.
 		} else if (
 			textMsg.startsWith('error:') &&

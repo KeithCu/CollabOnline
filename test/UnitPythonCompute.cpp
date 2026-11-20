@@ -18,6 +18,7 @@
 #include <common/Util.hpp>
 #include <lokassert.hpp>
 #include <net/HttpRequest.hpp>
+#include <test/SavedEnvironmentVariable.hpp>
 #include <wsd/COOLWSD.hpp>
 #include <wsd/ClientSession.hpp>
 #include <wsd/DocumentBroker.hpp>
@@ -34,6 +35,8 @@
 #include <Poco/Util/Application.h>
 #include <Poco/Util/LayeredConfiguration.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -193,6 +196,27 @@ public:
                   ///< in-flight duplicate dropped
         QueuedDuplicate, ///< repeated id waiting in the queue is dropped
         Images, ///< valid, invalid, and oversized image replies
+
+        // Shared session
+        DocumentShared, ///< document mode + property: one session_id, serial POSTs, close reset
+        SharedRerun, ///< shared: exact POSTs on finish, hard recalc, and edits
+        SharedOrder, ///< shared: FIFO order of A1:A3 on load and hard recalc
+        DocumentIsolated, ///< document mode without property: no session
+        IsolatedWithProperty, ///< isolated mode with property: no session
+        SharedWord, ///< unknown "shared" mode: falls back to isolated
+        IsolatedBesideShared, ///< isolated request does not wait behind a blocked shared one
+
+        // Shared session: reset
+        SharedReset, ///< Reset Python Session: one reset, then every cell reruns in same session
+        ResetBehindQueued, ///< reset queued behind a waiting first shared request runs after it
+        SharedServiceReset, ///< service session_reset reply reruns every cell once
+
+        // Error cases: session start and reset
+        StartFails, ///< throwing starts create no session and keep draining the queue
+        SharedResetFails, ///< 503 on reset: no rerun POSTs, view notified
+        SharedResetUnsupported, ///< URL not ending in /execute: no reset, view notified
+        SharedResetForbidden, ///< reset host outside KIT allowlist: no reset, kind=unsupported
+        ResetReadOnly, ///< reset from read-only view: refused and view notified
     };
 
 private:
@@ -204,6 +228,7 @@ private:
         CloseView, ///< CloseMidFlight and ViewClosed: close a view from invokeWSDTest
         WaitDestroy,
         WaitViewGone, ///< ViewClosed: the held result is released once wsd dropped view 0
+        WaitReset, ///< shared session: document closed, waiting for session reset
         Done
     };
 
@@ -223,6 +248,15 @@ private:
     /// ServiceErrors: delay before answering the slow POST. Past the script timeout
     /// but inside wsd's slack, letting the service's answer reach the kit.
     static constexpr std::chrono::seconds kSlowAnswer{ 2 };
+    /// Max wait for IsolatedBesideShared's isolated request to reach the service.
+    static constexpr std::chrono::seconds kBesideWait{ 2 };
+    /// Unterminated IPv6 host that makes Poco::URI throw and provides no reset endpoint.
+    static constexpr std::string_view kMalformedUrl = "http://[::1/v1/execute";
+    /// SharedServiceReset POST milestones: initial A1:A3 (3), edited A2/A3 error replies
+    /// where only the first sets session_reset (+2), and rerun A1:A3 (+3).
+    static constexpr std::size_t kServiceResetFirst = 3;
+    static constexpr std::size_t kServiceResetEdited = kServiceResetFirst + 2;
+    static constexpr std::size_t kServiceResetTotal = kServiceResetEdited + 3;
 
     const Scenario _scenario;
     std::atomic<Phase> _phase{ Phase::Load };
@@ -254,7 +288,6 @@ private:
     static inline std::mutex TransientErrorsMutex;
     static inline std::set<std::string> TransientErrors;
     static inline std::map<std::string, std::string> InjectedErrors; ///< id -> error
-    static constexpr std::string_view k500Body = R"({"status":"ok","result":5})";
     // Multipart: B1:B4 cell inputs (fraction, exponent, quoted/escaped non-ASCII text, empty).
     static inline const std::vector<std::string> kGridCells{ "0.1", "1.5e+30", "a\"b\\c\xC3\xA9",
                                                              "=\"\"" };
@@ -323,15 +356,18 @@ private:
         return missing;
     }
 
-    // Build a kit frame with raw id and optional code and data parts.
+    // Build a kit frame with raw id and optional code and data parts, and shared=1 if shared.
     static std::string kitFrame(const std::string& id, const std::optional<std::string>& code,
-                                const std::optional<std::string>& data = std::nullopt)
+                                const std::optional<std::string>& data = std::nullopt,
+                                bool shared = false)
     {
         std::string frame = "pythoncompute: id=" + std::to_string(id.size());
         if (code)
             frame += " code=" + std::to_string(code->size());
         if (data)
             frame += " data=" + std::to_string(data->size());
+        if (shared)
+            frame += " shared=1";
         return frame + '\n' + id + code.value_or("") + data.value_or("");
     }
 
@@ -347,6 +383,54 @@ private:
         };
         return _scenario == Scenario::KitFrame ? find(kKitFrameCases) : find(kMultipartCases);
     }
+
+    // Shared session scenarios. POSTs are recorded on websrv_poll and read on the main thread.
+    std::mutex _postsMutex;
+    std::vector<std::pair<std::string, std::string>> _posts; // (code, session_id or "")
+    std::vector<std::string> _resets; // session_id of each /v1/session/reset POST
+    std::string _docKey; // guarded by _postsMutex
+    std::atomic<bool> _brokerGone{ false };
+    // Hold the first POST until requestsBeforeRelease() kit frames arrive and queue in wsd.
+    std::atomic<bool> _firstHeld{ false };
+    std::atomic<std::size_t> _kitRequests{ 0 }; // pythoncompute: frames sent by kit
+    std::atomic<bool> _kitAskedShared{ false }; // true if any kit frame had shared=1
+    // True once views received pythonsessionactive:.
+    std::atomic<bool> _pythonSessionActiveSeen{ false };
+    // Current stage of a shared scenario (main thread). Each stage edits or recalculates, reads
+    // cells back, and verifies POSTs in checkStage().
+    std::size_t _stage = 0;
+    std::size_t _stagePostsFrom = 0; // index in _posts where current stage begins
+    std::vector<std::size_t> _resetsAfter; // POST count recorded before each reset
+    std::atomic<bool> _resetFailedSeen{ false }; // view received reset kind=failed
+    std::atomic<bool> _resetUnsupportedSeen{ false }; // view received reset kind=unsupported
+    std::atomic<bool> _resetNoSessionSeen{ false }; // view received reset kind=nosession
+    std::atomic<bool> _resetBusySeen{ false }; // view received reset kind=busy
+    std::atomic<bool> _resetReadOnlySeen{ false }; // view received reset kind=readonly
+    bool _isolatedResetSent = false; // isolated scenario sent reset (main thread)
+    // SharedReset: first reset socket held on websrv_poll until view receives kind=busy.
+    std::shared_ptr<StreamSocket> _heldReset;
+    bool _releaseReset = false; // websrv_poll: answer held or next reset immediately
+    // StartFails probe: send reset while A2 is held, then read a cell to confirm wsd
+    // queued the reset behind A3 before malforming the URL and releasing A2.
+    enum class ResetProbe
+    {
+        None,
+        Sent, // reset sent
+        Read, // follow-up cell read sent
+        Queued, // follow-up cell read returned
+        Released // URL malformed and A2 released
+    };
+    std::atomic<ResetProbe> _resetProbe{ ResetProbe::None };
+    // IsolatedBesideShared: document broker from the first view, guarded by _postsMutex.
+    std::weak_ptr<DocumentBroker> _broker;
+    std::optional<std::chrono::steady_clock::time_point> _besideSentAt; // main thread
+    std::atomic<bool> _besideAnswered{ false };
+    std::atomic<std::size_t> _checkFileInfoCount{ 0 }; // ResetReadOnly: second view is read-only
+    bool _readOnlyResetSent = false; // ResetReadOnly (onViewLoaded thread)
+    // SharedResetForbidden: saved KIT allowlist restored after the reset check.
+    std::optional<SavedEnvironmentVariable> _savedAllowlist;
+    // ResetBehindQueued: true once 8 isolated requests and 1 shared request are queued.
+    std::atomic<bool> _behindQueued{ false };
 
     static const char* name(Scenario e)
     {
@@ -365,6 +449,22 @@ private:
             case Scenario::KitFrame: return "UnitPythonComputeKitFrame";
             case Scenario::QueuedDuplicate: return "UnitPythonComputeQueuedDuplicate";
             case Scenario::Images: return "UnitPythonComputeImages";
+            case Scenario::SharedRerun: return "UnitPythonComputeSharedRerun";
+            case Scenario::SharedOrder: return "UnitPythonComputeSharedOrder";
+            case Scenario::DocumentShared: return "UnitPythonComputeDocumentShared";
+            case Scenario::DocumentIsolated: return "UnitPythonComputeDocumentIsolated";
+            case Scenario::IsolatedWithProperty: return "UnitPythonComputeIsolatedWithProperty";
+            case Scenario::SharedReset: return "UnitPythonComputeSharedReset";
+            case Scenario::SharedResetFails: return "UnitPythonComputeSharedResetFails";
+            case Scenario::SharedResetUnsupported:
+                return "UnitPythonComputeSharedResetUnsupported";
+            case Scenario::SharedWord: return "UnitPythonComputeSharedWord";
+            case Scenario::StartFails: return "UnitPythonComputeStartFails";
+            case Scenario::IsolatedBesideShared: return "UnitPythonComputeIsolatedBesideShared";
+            case Scenario::ResetReadOnly: return "UnitPythonComputeResetReadOnly";
+            case Scenario::SharedResetForbidden: return "UnitPythonComputeSharedResetForbidden";
+            case Scenario::ResetBehindQueued: return "UnitPythonComputeResetBehindQueued";
+            case Scenario::SharedServiceReset: return "UnitPythonComputeSharedServiceReset";
         }
         return "UnitPythonCompute";
     }
@@ -373,6 +473,187 @@ private:
 
     // Get the script timeout sent in meta. ServiceErrors uses 1 s to time out quickly.
     int timeoutSecs() const { return _scenario == Scenario::ServiceErrors ? 1 : kTimeoutSecs; }
+
+    // Test whether this scenario runs in the document's shared session.
+    bool sharedSession() const
+    {
+        return _scenario == Scenario::SharedRerun || _scenario == Scenario::SharedOrder
+               || _scenario == Scenario::DocumentShared
+               || _scenario == Scenario::SharedReset || _scenario == Scenario::SharedResetFails
+               || _scenario == Scenario::SharedResetUnsupported || _scenario == Scenario::StartFails
+               || _scenario == Scenario::IsolatedBesideShared
+               || _scenario == Scenario::ResetReadOnly
+               || _scenario == Scenario::SharedResetForbidden
+               || _scenario == Scenario::ResetBehindQueued
+               || _scenario == Scenario::SharedServiceReset;
+    }
+
+    // Test whether this scenario also injects isolated requests beside its shared session.
+    bool mixesIsolated() const
+    {
+        return _scenario == Scenario::IsolatedBesideShared
+               || _scenario == Scenario::ResetBehindQueued;
+    }
+
+    // Count expected reset POSTs (explicit reset plus close reset, or 0 without a reset endpoint).
+    std::size_t expectedResets() const
+    {
+        if (_scenario == Scenario::SharedResetUnsupported)
+            return 0;
+        if (_scenario == Scenario::SharedReset || _scenario == Scenario::SharedResetFails
+            || _scenario == Scenario::ResetBehindQueued)
+            return 2;
+        return sharedSession() ? 1 : 0;
+    }
+
+    // Count kit requests to wait for before releasing the held POST.
+    std::size_t requestsBeforeRelease() const
+    {
+        if (_scenario == Scenario::SharedServiceReset)
+            return kServiceResetEdited;
+        return _scenario == Scenario::StartFails ? 3 : 2;
+    }
+
+    // Get security.python_compute.session for this scenario in wsd.
+    std::string sessionConfig() const
+    {
+        switch (_scenario)
+        {
+            case Scenario::SharedRerun:
+            case Scenario::SharedOrder:
+            case Scenario::SharedReset:
+            case Scenario::SharedResetFails:
+            case Scenario::SharedResetUnsupported:
+            case Scenario::StartFails:
+            case Scenario::IsolatedBesideShared:
+            case Scenario::ResetReadOnly:
+            case Scenario::SharedResetForbidden:
+            case Scenario::ResetBehindQueued:
+            case Scenario::SharedServiceReset:
+            case Scenario::DocumentShared:
+            case Scenario::DocumentIsolated: return "document";
+            case Scenario::SharedWord: return "shared"; // unknown mode falls back to isolated
+            default: return "isolated";
+        }
+    }
+
+    // Test whether this scenario closes the document to verify teardown session reset.
+    bool closesDocument() const
+    {
+        return sharedSession() || _scenario == Scenario::DocumentIsolated
+               || _scenario == Scenario::IsolatedWithProperty
+               || _scenario == Scenario::SharedWord;
+    }
+
+    static std::string queryParameter(const Poco::URI& uri, const std::string& key)
+    {
+        for (const auto& [param, value] : uri.getQueryParameters())
+        {
+            if (param == key)
+                return value;
+        }
+        return std::string();
+    }
+
+    // Close the document views and wait for teardown and any session reset.
+    void closeAndWaitReset()
+    {
+        _phase = Phase::WaitReset;
+        if (_scenario == Scenario::ResetReadOnly)
+            deleteSocketAt(1);
+        deleteSocketAt(0);
+    }
+
+    // Set security.python_compute.url in wsd config.
+    static void setServiceUrl(const std::string& url)
+    {
+        Poco::Util::Application::instance().config().setString("security.python_compute.url", url);
+    }
+
+    // Build a JSON service reply body.
+    static std::string replyBody(std::string_view status,
+                                 std::optional<Poco::Dynamic::Var> result = std::nullopt,
+                                 std::optional<std::string_view> error = std::nullopt,
+                                 bool sessionReset = false)
+    {
+        Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
+        body->set("status", std::string(status));
+        if (result)
+            body->set("result", *result);
+        if (error)
+            body->set("error", std::string(*error));
+        if (sessionReset)
+            body->set("session_reset", true);
+        return JsonUtil::jsonToString(body);
+    }
+
+    static void answerResetOk(const std::shared_ptr<StreamSocket>& socket)
+    {
+        http::Response response(http::StatusCode::OK);
+        response.setBody(replyBody("ok"), "application/json");
+        socket->sendAndShutdown(response);
+    }
+
+    // SharedReset: answer the held session reset on websrv_poll, or the next one on arrival.
+    void releaseHeldReset()
+    {
+        COOLWSD::getWebServerPoll()->addCallback(
+            [this]()
+            {
+                _releaseReset = true;
+                if (_heldReset)
+                    answerResetOk(std::exchange(_heldReset, nullptr));
+            });
+    }
+
+    // IsolatedBesideShared: inject an isolated kit frame on the broker thread.
+    // The AddIn ignores the reply because the id is unknown.
+    void sendIsolatedBeside()
+    {
+        std::shared_ptr<DocumentBroker> broker;
+        {
+            std::lock_guard<std::mutex> lock(_postsMutex);
+            broker = _broker.lock();
+        }
+        LOK_ASSERT(broker);
+        _besideSentAt = std::chrono::steady_clock::now();
+        const std::weak_ptr<DocumentBroker> weakBroker = broker;
+        broker->addCallback(
+            [weakBroker]()
+            {
+                if (const std::shared_ptr<DocumentBroker> docBroker = weakBroker.lock())
+                    docBroker->handlePythonComputeRequest(std::make_shared<Message>(
+                        kitFrame("py-beside", "result=9"), Message::Dir::In));
+            });
+    }
+
+    // ResetBehindQueued: inject 8 held isolated requests and 1 queued shared request on the
+    // broker thread before any session exists.
+    void sendBehindQueued()
+    {
+        std::shared_ptr<DocumentBroker> broker;
+        {
+            std::lock_guard<std::mutex> lock(_postsMutex);
+            broker = _broker.lock();
+        }
+        LOK_ASSERT(broker);
+        const std::weak_ptr<DocumentBroker> weakBroker = broker;
+        broker->addCallback(
+            [this, weakBroker]()
+            {
+                const std::shared_ptr<DocumentBroker> docBroker = weakBroker.lock();
+                if (!docBroker)
+                    return;
+                for (std::size_t i = 1; i <= kInFlight; ++i)
+                    docBroker->handlePythonComputeRequest(std::make_shared<Message>(
+                        kitFrame("py-held-" + std::to_string(i), "result=9"),
+                        Message::Dir::In));
+                docBroker->handlePythonComputeRequest(std::make_shared<Message>(
+                    kitFrame("py-queued", "result=1", std::nullopt, true),
+                    Message::Dir::In));
+                _behindQueued = true;
+            });
+    }
 
     static std::string cellName(std::size_t row) { return "A" + std::to_string(row); }
 
@@ -406,6 +687,25 @@ private:
         typeCell(view, cell, "=PY(\"" + code + "\")");
         _expect.emplace_back(cell, expected);
     }
+
+    // Type =PY("code"; ref) into cell and expect it to read back as expected.
+    void enterPyRef(int view, const std::string& cell, const std::string& code,
+                    const std::string& ref, const std::string& expected)
+    {
+        goToCell(view, cell);
+        sendCommand(view, "uno .uno:EnterString "
+                          "{\"StringName\":{\"type\":\"string\",\"value\":\"=PY(\\\""
+                              + code + "\\\";" + ref + ")\"}}");
+        _expect.emplace_back(cell, expected);
+    }
+
+    void expectCell(const std::string& cell, const std::string& expected)
+    {
+        _expect.emplace_back(cell, expected);
+    }
+
+    // Trigger Hard Recalculate on view.
+    void hardRecalc(int view) { sendCommand(view, "uno .uno:CalculateHard"); }
 
     /// Calc interprets a typed cell lazily (on paint or read), and the test paints nothing:
     /// F9 interprets all of them now. Unchanged cells hit the AddIn's cache, so no new requests.
@@ -463,7 +763,8 @@ private:
         const std::string meta = JsonUtil::jsonToString(metaObj);
         injectFrames({
             // Malformed frames should be dropped: bad or mismatched lengths, unknown or repeated
-            // parts, missing newline, missing/empty/oversized/non-UTF-8 id, and a client meta part.
+            // parts, missing newline, a shared that is not 1 or repeated, missing/empty/
+            // oversized/non-UTF-8 id, and a client meta part.
             sizes + " data=1" + parts, sizes + parts + "x",
             "pythoncompute: id=" + std::to_string(id.size()) + " code=x" + parts,
             sizes + "x" + parts,
@@ -471,6 +772,7 @@ private:
                 + " code=+" + std::to_string(code.size()) + parts,
             sizes + " other=1" + parts + "x", sizes + " code=1" + parts + "x",
             sizes + " id=1" + parts + "x", sizes,
+            sizes + " shared=0" + parts, sizes + " shared=1 shared=1" + parts,
             "pythoncompute: code=" + std::to_string(code.size()) + '\n' + code,
             kitFrame("", code), kitFrame(std::string(kMaxIdBytes + 1, 'i'), code),
             kitFrame("x-\xFF", code),
@@ -530,7 +832,10 @@ private:
         WopiTestServer::timeout();
     }
 
-    void answer(const std::shared_ptr<StreamSocket>& socket, const std::string& code)
+    // Answer a POST by its code: "result=N" returns N ('#' starts a comment), "result=data"
+    // echoes data, and named codes return scenario-specific replies.
+    void answer(const std::shared_ptr<StreamSocket>& socket, const std::string& code,
+                const std::optional<std::string>& data = std::nullopt)
     {
         ++_answered;
         if (_scenario == Scenario::Multipart || _scenario == Scenario::KitFrame)
@@ -551,7 +856,7 @@ private:
         {
             // A valid result body: only the status check keeps it out of the cell.
             http::Response response(http::StatusCode::InternalServerError);
-            response.setBody(std::string(k500Body), "application/json");
+            response.setBody(replyBody("ok", 5), "application/json");
             socket->sendAndShutdown(response);
             return;
         }
@@ -580,11 +885,8 @@ private:
         if (code == "slow")
         {
             // Return a non-200 JSON error body whose "error" string should reach the kit.
-            Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
-            body->set("status", "error");
-            body->set("error", "slow");
             http::Response response(http::StatusCode::ServiceUnavailable);
-            response.setBody(JsonUtil::jsonToString(body), "application/json");
+            response.setBody(replyBody("error", std::nullopt, "slow"), "application/json");
             socket->sendAndShutdown(response);
             return;
         }
@@ -627,11 +929,34 @@ private:
             return;
         }
 
-        // "result=N" gives N.
+        if (_scenario == Scenario::SharedServiceReset && _answered > kServiceResetFirst
+            && _answered <= kServiceResetEdited)
+        {
+            // Shared POSTs run one at a time, matching _answered to request order.
+            http::Response response(http::StatusCode::OK);
+            response.setBody(replyBody("error", std::nullopt, "NameError",
+                                       _answered == kServiceResetFirst + 1),
+                             "application/json; charset=utf-8");
+            socket->sendAndShutdown(response);
+            return;
+        }
+
         LOK_ASSERT(code.starts_with("result="));
-        const std::string body = R"({"status":"ok","result":)" + code.substr(7) + '}';
+        std::string value = code.substr(7, code.find('#') == std::string::npos
+                                               ? std::string::npos
+                                               : code.find('#') - 7);
+        if (value == "data")
+        {
+            LOK_ASSERT(data.has_value());
+            value = data.value_or("null");
+        }
+        // SharedServiceReset: mark the first rerun reply with session_reset again.
+        const bool resetAgain = _scenario == Scenario::SharedServiceReset
+                                && _answered == kServiceResetEdited + 1;
+        const Poco::Dynamic::Var parsed = Poco::JSON::Parser().parse(value);
         http::Response response(http::StatusCode::OK);
-        response.setBody(body, "application/json; charset=utf-8");
+        response.setBody(replyBody("ok", parsed, std::nullopt, resetAgain),
+                         "application/json; charset=utf-8");
         socket->sendAndShutdown(response);
     }
 
@@ -694,7 +1019,7 @@ private:
     void answerTooLarge(const std::shared_ptr<StreamSocket>& socket, const std::string& code)
     {
         const std::string body
-            = R"({"status":"ok","result":")" + std::string(kSmallReplyCap, 'x') + "\"}";
+            = replyBody("ok", Poco::Dynamic::Var(std::string(kSmallReplyCap, 'x')));
         if (code == "big-sized")
         {
             http::Response response(http::StatusCode::OK);
@@ -719,6 +1044,23 @@ private:
             case Scenario::ViewClosed: return 1;
             case Scenario::ResponseTooLarge: return 2;
             case Scenario::Images: return 4;
+            // Stages: 4 initial cells (A3 and A4 run separately by cell key), 4 on hard recalc,
+            // and 2 after editing A1 (A1 and A2).
+            case Scenario::SharedRerun: return 4 + 4 + 2;
+            case Scenario::SharedOrder: return 3 + 3; // on load, then on hard recalc
+            case Scenario::DocumentShared:
+            case Scenario::SharedResetFails:
+            case Scenario::SharedResetUnsupported:
+            case Scenario::SharedResetForbidden: return 2; // no cell reruns
+            case Scenario::SharedReset: return 2 + 2; // A1 and A2, then both again
+            case Scenario::StartFails: return 2; // A2 and A4 (A1 and A3 fail before POST)
+            case Scenario::IsolatedBesideShared: return 3; // A1, isolated request, A2
+            case Scenario::ResetBehindQueued: return kInFlight + 1; // held isolated plus shared
+            case Scenario::SharedServiceReset: return kServiceResetTotal;
+            case Scenario::DocumentIsolated:
+            case Scenario::IsolatedWithProperty:
+            case Scenario::SharedWord:
+            case Scenario::ResetReadOnly: return 1;
             case Scenario::ServiceErrors: return 7;
             case Scenario::QueueFifo: return kQueueTotal;
             case Scenario::CloseMidFlight: return kInFlight;
@@ -729,10 +1071,425 @@ private:
         return 0;
     }
 
+    // Start stage _stage of a shared scenario and return false when no stages remain.
+    bool runStage()
+    {
+        switch (_scenario)
+        {
+            case Scenario::DocumentShared:
+            case Scenario::SharedReset:
+            case Scenario::SharedResetFails:
+            case Scenario::SharedResetUnsupported:
+            case Scenario::SharedResetForbidden:
+                if (_stage == 0)
+                {
+                    enterPy(0, "A1", "result=1", "1");
+                    enterPy(0, "A2", "result=2", "2");
+                    recalc(0);
+                    return true;
+                }
+                if (_stage == 1 && _scenario != Scenario::DocumentShared)
+                {
+                    // Send reset. SharedReset sends twice to trigger kind=busy while the first
+                    // is held.
+                    if (_scenario == Scenario::SharedResetForbidden)
+                    {
+                        // Narrow the KIT allowlist to another host. checkStage() restores it.
+                        _savedAllowlist.emplace("KIT_HOST_ALLOWLIST");
+                        ::setenv("KIT_HOST_ALLOWLIST", "192.0.2.1/32", 1);
+                    }
+                    sendCommand(0, "resetpythonsession");
+                    if (_scenario == Scenario::SharedReset)
+                        sendCommand(0, "resetpythonsession");
+                    return true;
+                }
+                if (_stage == 2 && _scenario != Scenario::DocumentShared)
+                {
+                    // Round-trip through the kit after reset to catch unexpected recalc POSTs.
+                    expectCell("A1", "1");
+                    expectCell("A2", "2");
+                    return true;
+                }
+                return false;
+            case Scenario::SharedRerun:
+                return runSharedRerunStage();
+            case Scenario::StartFails:
+                return runStartFailsStage();
+            case Scenario::SharedServiceReset:
+                return runServiceResetStage();
+            case Scenario::IsolatedBesideShared:
+                if (_stage > 0)
+                    return false;
+                // Service holds A1 until the isolated request arrives while A2 waits behind A1.
+                enterPy(0, "A1", "result=1", "1");
+                enterPy(0, "A2", "result=2", "2");
+                recalc(0);
+                return true;
+            case Scenario::ResetReadOnly:
+                if (_stage == 0)
+                {
+                    enterPy(0, "A1", "result=1", "1");
+                    recalc(0);
+                    return true;
+                }
+                if (_stage == 1)
+                {
+                    // Open a read-only view. onViewLoaded() sends the reset from it.
+                    addWebSocket();
+                    sendCommand(1, "load url=" + getWopiSrc());
+                    return true;
+                }
+                return false;
+            case Scenario::ResetBehindQueued:
+                if (_stage == 0)
+                {
+                    goToCell(0, "A1");
+                    sendCommand(0, "uno .uno:EnterString "
+                                   "{\"StringName\":{\"type\":\"string\",\"value\":\"x\"}}");
+                    sendBehindQueued();
+                    return true;
+                }
+                if (_stage == 1)
+                {
+                    // Shared request has no session yet. A cell read after reset confirms wsd
+                    // processed it.
+                    sendCommand(0, "resetpythonsession");
+                    expectCell("A1", "x");
+                    return true;
+                }
+                // Stage 2: checkStage() released held requests. Reset now follows the shared one.
+                return _stage == 2;
+            case Scenario::SharedOrder:
+                if (_stage > 1)
+                    return false;
+                // Loaded cells start dirty. F9 evaluates them now.
+                if (_stage == 0)
+                    recalc(0);
+                else
+                    hardRecalc(0);
+                for (std::size_t row = 1; row <= 3; ++row)
+                    expectCell(cellName(row), std::to_string(row));
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool runSharedRerunStage()
+    {
+        if (_stage == 0)
+        {
+            enterPy(0, "A1", "result=1", "1");
+            enterPyRef(0, "A2", "result=data", "A1", "1");
+            enterPy(0, "A3", "result=5", "5");
+            enterPy(0, "A4", "result=5", "5");
+            recalc(0);
+            return true;
+        }
+        if (_stage == 1)
+        {
+            hardRecalc(0); // nothing changed
+            expectCell("A1", "1");
+            expectCell("A2", "1");
+            expectCell("A3", "5");
+            expectCell("A4", "5");
+            return true;
+        }
+        if (_stage == 2)
+        {
+            // A1 keeps showing 1, yet A2 should still rerun.
+            enterPy(0, "A1", "result=1 # v2", "1");
+            recalc(0);
+            expectCell("A2", "1");
+            return true;
+        }
+        return false;
+    }
+
+    bool runStartFailsStage()
+    {
+        switch (_stage)
+        {
+            case 0:
+                // URL is malformed from load, causing start to throw before any shared POST.
+                enterPy(0, "A1", "result=1", "#VALUE!");
+                recalc(0);
+                return true;
+            case 1:
+                sendCommand(0, "resetpythonsession");
+                return true;
+            case 2:
+                // Hold A2 while A3 and reset queue behind it. Then malform the URL and release A2.
+                setServiceUrl(helpers::getTestServerURI() + "/v1/execute");
+                enterPy(0, "A2", "result=2", "2");
+                enterPy(0, "A3", "result=3", "#VALUE!");
+                recalc(0);
+                return true;
+            case 3:
+                // Verify failed starts freed their slots.
+                setServiceUrl(helpers::getTestServerURI() + "/v1/execute");
+                enterPy(0, "A4", "result=4", "4");
+                recalc(0);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool runServiceResetStage()
+    {
+        switch (_stage)
+        {
+            case 0:
+                typeCell(0, "D1", "1");
+                enterPy(0, "A1", "result=1", "1");
+                enterPyRef(0, "A2", "result=data", "D1", "1");
+                enterPyRef(0, "A3", "result=data#3", "D1", "1");
+                recalc(0);
+                return true;
+            case 1:
+                // Hold the first of A2/A3 until both reach wsd to keep one pending at reset.
+                typeCell(0, "D1", "2");
+                recalc(0);
+                return true;
+            case 2:
+                // The pending cell finished with an error. F9 should rerun it.
+                recalc(0);
+                return true;
+            case 3:
+                // Round-trip through the kit to catch any unexpected extra POSTs or #BUSY! cells.
+                expectCell("A1", "1");
+                expectCell("A2", "2");
+                expectCell("A3", "2");
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // Test whether server-side stage work has completed beyond cell readbacks.
+    bool stageReady()
+    {
+        if (_scenario == Scenario::SharedServiceReset)
+        {
+            // Stage 1 waits for the first rerun POST. Stage 2 waits for all rerun replies.
+            if (_stage == 1)
+                return _postCount > kServiceResetEdited;
+            return _stage != 2 || _answered == kServiceResetTotal;
+        }
+        if (_scenario == Scenario::StartFails)
+        {
+            if (_stage == 1)
+                return _resetNoSessionSeen || _resetUnsupportedSeen; // checkStage() distinguishes
+            return _stage != 2 || _resetUnsupportedSeen;
+        }
+        if (_scenario == Scenario::ResetBehindQueued)
+        {
+            if (_stage == 0)
+                return _behindQueued && _postCount == kInFlight;
+            std::lock_guard<std::mutex> lock(_postsMutex);
+            return _stage != 2 || !_resets.empty();
+        }
+        if (_stage != 1)
+            return true;
+        if (_scenario == Scenario::SharedReset)
+        {
+            // Wait for kind=busy, reset completion, and both A1/A2 rerun replies.
+            std::lock_guard<std::mutex> lock(_postsMutex);
+            return _resetBusySeen && !_resets.empty() && _posts.size() == 4 && _answered == 4;
+        }
+        if (_scenario == Scenario::ResetReadOnly)
+            return _resetReadOnlySeen;
+        // Wait for the reset error before stage 2 reads cells back.
+        if (_scenario == Scenario::SharedResetFails)
+            return _resetFailedSeen;
+        if (_scenario == Scenario::SharedResetUnsupported
+            || _scenario == Scenario::SharedResetForbidden)
+            return _resetUnsupportedSeen;
+        return true;
+    }
+
+    // Join codes POSTed since the previous stage with '|', sorted unless ordered is true.
+    std::string stagePosts(bool ordered)
+    {
+        std::vector<std::string> codes;
+        {
+            std::lock_guard<std::mutex> lock(_postsMutex);
+            for (std::size_t i = _stagePostsFrom; i < _posts.size(); ++i)
+                codes.push_back(_posts[i].first);
+            _stagePostsFrom = _posts.size();
+        }
+        std::string joined;
+        for (const std::string& code : codes)
+            joined += (joined.empty() ? "" : "|") + code;
+        TST_LOG(name(_scenario) << " stage " << _stage << " POSTs in order: " << joined);
+        if (ordered)
+            return joined;
+        std::sort(codes.begin(), codes.end());
+        joined.clear();
+        for (const std::string& code : codes)
+            joined += (joined.empty() ? "" : "|") + code;
+        return joined;
+    }
+
+    // Verify POSTs and reset outcomes recorded for stage _stage.
+    void checkStage()
+    {
+        switch (_scenario)
+        {
+            case Scenario::DocumentShared:
+                LOK_ASSERT_EQUAL_STR("result=1|result=2", stagePosts(false));
+                // Views should receive pythonsessionactive: once the shared session starts.
+                LOK_ASSERT(_pythonSessionActiveSeen.load());
+                break;
+            case Scenario::SharedReset:
+            case Scenario::SharedResetFails:
+            case Scenario::SharedResetUnsupported:
+            case Scenario::SharedResetForbidden:
+            {
+                const bool resetStage = _stage == 1;
+                const bool again = resetStage && _scenario == Scenario::SharedReset;
+                if (resetStage)
+                    _savedAllowlist.reset(); // allow the close-time reset to reach the service
+                {
+                    std::lock_guard<std::mutex> lock(_postsMutex);
+                    if (resetStage
+                        && (_scenario == Scenario::SharedResetUnsupported
+                            || _scenario == Scenario::SharedResetForbidden))
+                        LOK_ASSERT(_resets.empty());
+                    else if (resetStage)
+                    {
+                        // Expect one reset after the initial two runs.
+                        LOK_ASSERT_EQUAL(static_cast<std::size_t>(1), _resets.size());
+                        LOK_ASSERT_EQUAL(static_cast<std::size_t>(2), _resetsAfter.front());
+                    }
+                }
+                LOK_ASSERT_EQUAL_STR((_stage == 0 || again) ? "result=1|result=2" : "",
+                                     stagePosts(false));
+                if (_scenario == Scenario::SharedReset
+                    || _scenario == Scenario::SharedResetForbidden)
+                    LOK_ASSERT(!_resetFailedSeen);
+                if (_scenario == Scenario::SharedResetFails)
+                    LOK_ASSERT(!_resetUnsupportedSeen);
+                break;
+            }
+            case Scenario::SharedRerun:
+                if (_stage < 2)
+                {
+                    // A2 should run after A1 (its data), while A3 and A4 run independently.
+                    std::vector<std::string> order;
+                    {
+                        std::lock_guard<std::mutex> lock(_postsMutex);
+                        for (std::size_t i = _stagePostsFrom; i < _posts.size(); ++i)
+                            order.push_back(_posts[i].first);
+                    }
+                    const auto first = std::find(order.begin(), order.end(), "result=1");
+                    const auto dependent = std::find(order.begin(), order.end(), "result=data");
+                    LOK_ASSERT(first < dependent);
+                    LOK_ASSERT_EQUAL_STR("result=1|result=5|result=5|result=data",
+                                         stagePosts(false));
+                }
+                else
+                    LOK_ASSERT_EQUAL_STR("result=1 # v2|result=data", stagePosts(true));
+                break;
+            case Scenario::SharedOrder:
+                // Verify strict FIFO execution order matching Calc evaluation.
+                LOK_ASSERT_EQUAL_STR("result=1|result=2|result=3", stagePosts(true));
+                break;
+            case Scenario::StartFails:
+            {
+                {
+                    // Queued reset had no endpoint and should never reach the service.
+                    std::lock_guard<std::mutex> lock(_postsMutex);
+                    LOK_ASSERT(_resets.empty());
+                }
+                if (_stage == 1)
+                {
+                    LOK_ASSERT(_resetNoSessionSeen);
+                    LOK_ASSERT(!_resetUnsupportedSeen);
+                }
+                LOK_ASSERT(!_resetFailedSeen);
+                static constexpr std::array<std::string_view, 4> kStagePosts{ "", "", "result=2",
+                                                                                "result=4" };
+                LOK_ASSERT_EQUAL_STR(std::string(kStagePosts[_stage]), stagePosts(true));
+                break;
+            }
+            case Scenario::ResetBehindQueued:
+            {
+                if (_stage == 1)
+                {
+                    // Reset should queue behind the shared request rather than fail with nosession.
+                    LOK_ASSERT(!_resetNoSessionSeen);
+                    {
+                        std::lock_guard<std::mutex> lock(_postsMutex);
+                        LOK_ASSERT(_resets.empty());
+                    }
+                    releaseHeld(0);
+                }
+                else if (_stage == 2)
+                {
+                    std::lock_guard<std::mutex> lock(_postsMutex);
+                    LOK_ASSERT_EQUAL(kInFlight + 1, _resetsAfter.front());
+                    LOK_ASSERT_EQUAL_STR("result=1", _posts.back().first);
+                }
+                LOK_ASSERT(!_resetFailedSeen);
+                break;
+            }
+            case Scenario::SharedServiceReset:
+                // Stage 1 finishes mid-rerun. Stage 2 checks the combined POSTs of stages 1 and 2.
+                if (_stage == 0)
+                    LOK_ASSERT_EQUAL_STR("result=1|result=data|result=data#3", stagePosts(false));
+                else if (_stage == 2)
+                    LOK_ASSERT_EQUAL_STR(
+                        "result=1|result=data|result=data|result=data#3|result=data#3",
+                        stagePosts(false));
+                else if (_stage == 3)
+                    LOK_ASSERT_EQUAL_STR("", stagePosts(false));
+                break;
+            case Scenario::IsolatedBesideShared:
+                LOK_ASSERT(_besideAnswered);
+                LOK_ASSERT_EQUAL_STR("result=1|result=9|result=2", stagePosts(true));
+                break;
+            case Scenario::ResetReadOnly:
+            {
+                {
+                    std::lock_guard<std::mutex> lock(_postsMutex);
+                    LOK_ASSERT(_resets.empty());
+                }
+                LOK_ASSERT_EQUAL_STR(_stage == 0 ? "result=1" : "", stagePosts(true));
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
 public:
+    static const char* documentName(Scenario scenario)
+    {
+        switch (scenario)
+        {
+            case Scenario::Load: return "pythoncompute.ods";
+            // Documents with PythonSharedSession = true. pythoncompute-order.ods also has A1:A3.
+            case Scenario::SharedOrder: return "pythoncompute-order.ods";
+            case Scenario::SharedRerun:
+            case Scenario::DocumentShared:
+            case Scenario::IsolatedWithProperty:
+            case Scenario::SharedWord:
+            case Scenario::SharedReset:
+            case Scenario::SharedResetFails:
+            case Scenario::SharedResetUnsupported:
+            case Scenario::StartFails:
+            case Scenario::IsolatedBesideShared:
+            case Scenario::ResetReadOnly:
+            case Scenario::SharedResetForbidden:
+            case Scenario::SharedServiceReset: return "pythoncompute-shared.ods";
+            default: return "empty.ods";
+        }
+    }
+
     explicit UnitPythonCompute(Scenario scenario)
-        : WopiTestServer(name(scenario), scenario == Scenario::Load ? "pythoncompute.ods"
-                                                                    : "empty.ods")
+        : WopiTestServer(name(scenario), documentName(scenario))
         , _scenario(scenario)
     {
     }
@@ -750,25 +1507,65 @@ public:
         else if (_scenario == Scenario::ResponseTooLarge || _scenario == Scenario::Images)
             cap = kSmallReplyCap;
         config.setInt("security.python_compute.max_payload_bytes", cap);
+        // Forkit inherits one config snapshot from the first scenario, keeping kit in "document"
+        // mode (honored only for documents with PythonSharedSession = true). Each scenario sets
+        // wsd's own session mode in invokeWSDTest() before load.
+        config.setString("security.python_compute.session", "document");
     }
 
     bool handleHttpRequest(const Poco::Net::HTTPRequest& request, std::istream& message,
                            const std::shared_ptr<StreamSocket>& socket) override
     {
         const Poco::URI reqUri(request.getURI());
-        if (reqUri.getPath() != "/v1/execute")
+        if (reqUri.getPath() == "/v1/session/reset")
+        {
+            if (UnitBase::get().isFinished())
+                return false;
+            LOK_ASSERT_MESSAGE("a session reset only for a shared session", sharedSession());
+            LOK_ASSERT_EQUAL_STR("POST", request.getMethod());
+            bool first = false;
+            {
+                std::lock_guard<std::mutex> lock(_postsMutex);
+                first = _resets.empty();
+                _resets.push_back(queryParameter(reqUri, "session_id"));
+                _resetsAfter.push_back(_posts.size());
+            }
+            if (first && _scenario == Scenario::SharedResetFails)
+            {
+                http::Response response(http::StatusCode::ServiceUnavailable);
+                response.setBody(replyBody("error", std::nullopt, "busy"), "application/json");
+                socket->sendAndShutdown(response);
+                return true;
+            }
+            if (first && _scenario == Scenario::SharedReset && !_releaseReset)
+            {
+                _heldReset = socket; // hold to make the second reset hit busy
+                return true;
+            }
+            answerResetOk(socket);
+            return true;
+        }
+        // SharedResetUnsupported POSTs to /v1/execute/.
+        if (reqUri.getPath() != "/v1/execute" && reqUri.getPath() != "/v1/execute/")
             return WopiTestServer::handleHttpRequest(request, message, socket);
 
         // Ignore requests arriving from wsd after the test has already passed.
         if (UnitBase::get().isFinished())
             return false;
 
-        LOK_ASSERT_MESSAGE("no POST may reach the service in this scenario",
-                           expectedPosts() > 0);
         LOK_ASSERT_EQUAL_STR("POST", request.getMethod());
         ++_postCount;
+        // Fail immediately on extra POSTs rather than hanging on unsettled cells.
+        LOK_ASSERT_MESSAGE("no more POSTs than the scenario expects",
+                           _postCount <= expectedPosts());
         LOK_ASSERT_MESSAGE("at most 8 POSTs open at once",
                            _postCount - _answered <= kInFlight);
+        const std::string sessionId = queryParameter(reqUri, "session_id");
+        // Isolated requests sent alongside a shared session carry no session_id.
+        const bool isolatedPost = mixesIsolated() && sessionId.empty();
+        if (sharedSession() && !isolatedPost)
+            LOK_ASSERT_MESSAGE("one POST open at a time in a shared session",
+                               _postCount - _answered <= 1);
 
         std::ostringstream bodyStream;
         Poco::StreamCopier::copyStream(message, bodyStream);
@@ -777,6 +1574,17 @@ public:
         const std::string& contentType = request.getContentType();
         LOK_ASSERT_MESSAGE("python compute POST must be multipart/form-data",
                            contentType.find("multipart/form-data") != std::string::npos);
+        if (sharedSession() && !isolatedPost)
+        {
+            // session_id should be random hex ("cool-..."), never derived from _docKey.
+            LOK_ASSERT_MESSAGE("session_id", sessionId.starts_with("cool-"));
+            LOK_ASSERT_EQUAL(std::string::npos, sessionId.find("wopi"));
+            std::lock_guard<std::mutex> lock(_postsMutex);
+            LOK_ASSERT(!_docKey.empty());
+            LOK_ASSERT_EQUAL(std::string::npos, sessionId.find(_docKey));
+        }
+        else
+            LOK_ASSERT(reqUri.getQuery().find("session_id") == std::string::npos);
         LOK_ASSERT_MESSAGE("boundary=", contentType.find("boundary=") != std::string::npos);
         const auto parts = parseMultipartExecute(contentType, rawBody);
         LOK_ASSERT_MESSAGE("multipart parse", parts);
@@ -800,6 +1608,20 @@ public:
         LOK_ASSERT(JsonUtil::findJSONValue(metaObj, "timeout_ms", timeoutMs));
         LOK_ASSERT_EQUAL(static_cast<Poco::Int64>(timeoutSecs()) * 1000, timeoutMs);
         const std::string& code = parts->code;
+        const std::optional<std::string> data =
+            parts->hasData ? std::optional<std::string>(parts->data) : std::nullopt;
+
+        // session_id belongs in the URL query only, never in meta.
+        LOK_ASSERT(!metaObj->has("session_id"));
+        if (isolatedPost && _scenario == Scenario::IsolatedBesideShared)
+        {
+            LOK_ASSERT_EQUAL_STR("py-beside", requestId);
+            LOK_ASSERT_EQUAL_STR("result=9", code);
+        }
+        {
+            std::lock_guard<std::mutex> lock(_postsMutex);
+            _posts.emplace_back(code, sessionId);
+        }
 
         if (_scenario == Scenario::Multipart)
         {
@@ -880,6 +1702,10 @@ public:
                 _held.emplace_back(socket, code); // answered once the view has closed
                 _phase = Phase::CloseView;
                 break;
+            case Scenario::ResetBehindQueued:
+                if (!answerHeldOrNew(socket, code)) // hold until reset is queued
+                    _held.emplace_back(socket, code);
+                break;
             case Scenario::ServiceErrors:
                 if (code == "hang")
                     _held.emplace_back(socket, code); // wsd waits 1 s plus 5 s slack
@@ -900,8 +1726,38 @@ public:
                 else if (_postCount == kInFlight + 1)
                     releaseHeld(kInFlight - 1);
                 break;
+            case Scenario::DocumentShared:
+            case Scenario::StartFails:
+            case Scenario::IsolatedBesideShared:
+                if (_postCount == 1)
+                {
+                    // Hold the first POST until DocumentShared gets A2, StartFails queues reset,
+                    // or IsolatedBesideShared gets its isolated request.
+                    _held.emplace_back(socket, code);
+                    _firstHeld = true;
+                }
+                else if (isolatedPost)
+                {
+                    // Isolated request should arrive before A1 finishes, without waiting behind A2.
+                    LOK_ASSERT_EQUAL(static_cast<std::size_t>(0), _answered.load());
+                    answer(socket, code);
+                    _besideAnswered = true;
+                    releaseHeld(0);
+                }
+                else
+                    answer(socket, code);
+                break;
+            case Scenario::SharedServiceReset:
+                if (_postCount == kServiceResetFirst + 1)
+                {
+                    _held.emplace_back(socket, code);
+                    _firstHeld = true;
+                }
+                else
+                    answer(socket, code, data);
+                break;
             default:
-                answer(socket, code);
+                answer(socket, code, data);
                 break;
         }
         return true;
@@ -944,6 +1800,26 @@ public:
                 break;
             case Scenario::QueuedDuplicate:
                 injectQueuedDuplicate();
+                break;
+            case Scenario::SharedRerun:
+            case Scenario::SharedOrder:
+            case Scenario::DocumentShared:
+            case Scenario::SharedReset:
+            case Scenario::SharedResetFails:
+            case Scenario::SharedResetUnsupported:
+            case Scenario::StartFails:
+            case Scenario::IsolatedBesideShared:
+            case Scenario::ResetReadOnly:
+            case Scenario::SharedResetForbidden:
+            case Scenario::ResetBehindQueued:
+            case Scenario::SharedServiceReset:
+                runStage();
+                break;
+            case Scenario::DocumentIsolated:
+            case Scenario::IsolatedWithProperty:
+            case Scenario::SharedWord:
+                enterPy(0, "A1", "result=1", "1");
+                recalc(0);
                 break;
             case Scenario::CloseMidFlight:
                 // Fill the 8 slots; the 9th waits.
@@ -997,6 +1873,13 @@ public:
 
     bool onViewLoaded(const std::string& message) override
     {
+        if (_scenario == Scenario::ResetReadOnly && message.find("views=2") != std::string::npos
+            && !_readOnlyResetSent)
+        {
+            _readOnlyResetSent = true;
+            sendCommand(1, "resetpythonsession");
+            return true;
+        }
         if (_scenario != Scenario::ViewClosed || message.find("views=2") == std::string::npos)
             return false;
         // Requests belong to the document. View 0 closes while held and view 1 reads the result.
@@ -1006,8 +1889,42 @@ public:
         return true;
     }
 
+    bool onFilterLOKitMessage(const std::shared_ptr<Message>& message) override
+    {
+        constexpr std::string_view prefix = "pythoncompute:";
+        const std::string_view text(message->data().data(), message->size());
+        if (!text.starts_with(prefix) || _phase == Phase::Done)
+            return false;
+        ++_kitRequests;
+        const StringVector& tokens = message->tokens(); // first line only
+        for (std::size_t i = 1; i < tokens.size(); ++i)
+            if (tokens.equals(i, "shared=1"))
+                _kitAskedShared = true;
+        return false;
+    }
+
     bool onFilterSendWebSocketMessage(std::string_view data, WSOpCode, bool, int&) override
     {
+        if (data.starts_with("pythonsessionactive:"))
+        {
+            _pythonSessionActiveSeen = true;
+            return false;
+        }
+        if (data.starts_with("error: cmd=resetpythonsession kind=failed"))
+            _resetFailedSeen = true;
+        if (data.starts_with("error: cmd=resetpythonsession kind=unsupported"))
+            _resetUnsupportedSeen = true;
+        if (data.starts_with("error: cmd=resetpythonsession kind=nosession"))
+            _resetNoSessionSeen = true;
+        if (data.starts_with("error: cmd=resetpythonsession kind=busy"))
+        {
+            _resetBusySeen = true;
+            if (_scenario == Scenario::SharedReset)
+                releaseHeldReset();
+        }
+        if (data.starts_with("error: cmd=resetpythonsession kind=readonly"))
+            _resetReadOnlySeen = true;
+
         // ServiceErrors: a non-200 reaches the kit as wsd's own transient error, not the body.
         constexpr std::string_view resultPrefix = "pythoncomputeresult:";
         if (data.starts_with(resultPrefix))
@@ -1048,6 +1965,8 @@ public:
             LOK_ASSERT_EQUAL_STR(expected, text);
             ++_checked;
         }
+        if (_resetProbe == ResetProbe::Read)
+            _resetProbe = ResetProbe::Queued;
         _querying = false;
         return false;
     }
@@ -1067,8 +1986,32 @@ public:
             _viewGone = true;
     }
 
+    void onDocBrokerCreate(const std::string& docKey) override
+    {
+        std::lock_guard<std::mutex> lock(_postsMutex);
+        _docKey = docKey;
+    }
+
+    void onDocBrokerViewLoaded(const std::string&,
+                               const std::shared_ptr<ClientSession>& session) override
+    {
+        std::lock_guard<std::mutex> lock(_postsMutex);
+        if (_broker.expired())
+            _broker = session->getDocumentBroker();
+    }
+
+    void configCheckFileInfo(const Poco::Net::HTTPRequest&,
+                             Poco::JSON::Object::Ptr& fileInfo) override
+    {
+        // ResetReadOnly: make the second view read-only.
+        if (_scenario == Scenario::ResetReadOnly && _checkFileInfoCount++ > 0)
+            fileInfo->set("UserCanWrite", "false");
+    }
+
     void onDocBrokerDestroy(const std::string& docKey) override
     {
+        if (_phase == Phase::WaitReset)
+            _brokerGone = true;
         if (_scenario != Scenario::CloseMidFlight || _phase != Phase::WaitDestroy)
             return;
         const auto elapsed = std::chrono::steady_clock::now() - _closedAt;
@@ -1107,9 +2050,66 @@ public:
                     _phase = Phase::Check;
                 }
                 return;
+            case Phase::WaitReset:
+            {
+                // Close-time reset runs on the web server poll and may arrive after teardown.
+                if (!_brokerGone)
+                    return;
+                std::lock_guard<std::mutex> lock(_postsMutex);
+                if (!sharedSession())
+                {
+                    // Isolated scenarios should send no reset.
+                    LOK_ASSERT(_resets.empty());
+                    LOK_ASSERT_EQUAL(expectedPosts(), _posts.size());
+                    LOK_ASSERT(!_resetFailedSeen);
+                    LOK_ASSERT(_resetNoSessionSeen);
+                    // Views should never receive pythonsessionactive: without a shared session.
+                    LOK_ASSERT(!_pythonSessionActiveSeen.load());
+                    // Kit asks for shared only with the property. wsd keeps it isolated either way.
+                    LOK_ASSERT_EQUAL(_scenario == Scenario::IsolatedWithProperty
+                                         || _scenario == Scenario::SharedWord,
+                                     _kitAskedShared.load());
+                    finish(std::string(name(_scenario)) + ": no session, no reset");
+                    return;
+                }
+                if (_resets.size() < expectedResets())
+                    return;
+                LOK_ASSERT_EQUAL(expectedResets(), _resets.size());
+                // Every shared scenario ends on a shared POST.
+                for (const std::string& resetId : _resets)
+                    LOK_ASSERT_EQUAL_STR(_posts.back().second, resetId);
+                LOK_ASSERT_EQUAL(expectedPosts(), _posts.size()); // no late POSTs
+                finish(std::string(name(_scenario)) + ": session reset on close");
+                return;
+            }
             case Phase::Check:
                 if (_scenario == Scenario::ServiceErrors)
                     answerSlowWhenDue();
+                // Release the held POST only after the expected kit frames reached wsd, ensuring
+                // later requests queued behind it before completion.
+                if (_firstHeld && _kitRequests >= requestsBeforeRelease())
+                {
+                    _firstHeld = false;
+                    if (_scenario == Scenario::IsolatedBesideShared)
+                        sendIsolatedBeside(); // handleHttpRequest() releases A1
+                    else if (_scenario == Scenario::StartFails)
+                    {
+                        sendCommand(0, "resetpythonsession");
+                        _resetProbe = ResetProbe::Sent;
+                    }
+                    else
+                        releaseHeld(0);
+                }
+                if (_resetProbe == ResetProbe::Queued)
+                {
+                    _resetProbe = ResetProbe::Released;
+                    setServiceUrl(std::string(kMalformedUrl));
+                    releaseHeld(0);
+                }
+                if (_besideSentAt && !_besideAnswered)
+                    LOK_ASSERT_MESSAGE("the isolated request waited behind the shared one",
+                                       std::chrono::steady_clock::now() - *_besideSentAt
+                                           < kBesideWait);
                 if (_querying)
                     return;
                 if (_checked == _expect.size())
@@ -1168,13 +2168,46 @@ public:
                         LOK_ASSERT_EQUAL(static_cast<std::size_t>(1), count.ok);
                         LOK_ASSERT_EQUAL(static_cast<std::size_t>(0), count.error);
                     }
+                    if (sharedSession())
+                    {
+                        if (!stageReady())
+                            return;
+                        checkStage();
+                        ++_stage;
+                        if (runStage())
+                            return;
+                    }
                     LOK_ASSERT_EQUAL(expectedPosts(), _postCount.load());
+                    if (closesDocument())
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(_postsMutex);
+                            // Every shared POST should share one session_id, skipping injected
+                            // isolated POSTs.
+                            for (const auto& post : _posts)
+                                if (!mixesIsolated() || !post.second.empty())
+                                    LOK_ASSERT_EQUAL_STR(_posts.back().second, post.second);
+                        }
+                        // Send reset in isolated scenarios to verify kind=nosession, then re-read
+                        // a cell to flush view 0 before closing.
+                        if (!sharedSession() && !_isolatedResetSent)
+                        {
+                            _isolatedResetSent = true;
+                            sendCommand(0, "resetpythonsession");
+                            const std::pair<std::string, std::string> last = _expect.back();
+                            _expect.push_back(last);
+                            return;
+                        }
+                        closeAndWaitReset();
+                        return;
+                    }
                     if (_scenario == Scenario::ServiceErrors)
                     {
                         std::lock_guard<std::mutex> lock(TransientErrorsMutex);
                         // The "error" string; else the body, if valid UTF-8; else wsd's text.
+                        const std::string body500 = replyBody("ok", 5);
                         for (const std::string_view error :
-                             { std::string_view("busy"), k500Body, k503Text,
+                             { std::string_view("busy"), std::string_view(body500), k503Text,
                                std::string_view("Python compute HTTP 503") })
                             LOK_ASSERT_MESSAGE(std::string(error),
                                                TransientErrors.count(std::string(error)) == 1);
@@ -1198,6 +2231,8 @@ public:
                     return;
                 }
                 _querying = true;
+                if (_resetProbe == ResetProbe::Sent)
+                    _resetProbe = ResetProbe::Read; // cell read sent after reset on the same socket
                 goToCell(_readView, _expect[_checked].first);
                 sendCommand(_readView, "gettextselection mimetype=text/plain;charset=utf-8");
                 return;
@@ -1209,11 +2244,18 @@ public:
         // endpoint only once the WSD listener has its final port.
         auto& config = Poco::Util::Application::instance().config();
         config.setBool("security.python_compute.enable", enabled());
+        config.setString("security.python_compute.session", sessionConfig());
         // Refused: port 1 on loopback has no listener.
-        config.setString("security.python_compute.url",
-                         _scenario == Scenario::Refused
-                             ? std::string("http://127.0.0.1:1/v1/execute")
-                             : helpers::getTestServerURI() + "/v1/execute");
+        // SharedResetUnsupported: a trailing slash leaves no reset endpoint.
+        // StartFails: malformed until its stage 2.
+        if (_scenario == Scenario::Refused)
+            setServiceUrl("http://127.0.0.1:1/v1/execute");
+        else if (_scenario == Scenario::StartFails)
+            setServiceUrl(std::string(kMalformedUrl));
+        else
+            setServiceUrl(helpers::getTestServerURI()
+                          + (_scenario == Scenario::SharedResetUnsupported ? "/v1/execute/"
+                                                                           : "/v1/execute"));
         _phase = Phase::WaitLoad;
         initWebsocket("/wopi/files/0?access_token=anything");
         sendCommand(0, "load url=" + getWopiSrc());
@@ -1224,7 +2266,7 @@ UnitBase** unit_create_wsd_multi(void)
 {
     using S = UnitPythonCompute::Scenario;
     // Load first: forkit keeps Load's config, and Disabled needs a kit forked with enable on.
-    return new UnitBase*[14]{ new UnitPythonCompute(S::Load),
+    return new UnitBase*[30]{ new UnitPythonCompute(S::Load),
                               new UnitPythonCompute(S::Disabled),
                               new UnitPythonCompute(S::TooLarge),
                               new UnitPythonCompute(S::CloseMidFlight),
@@ -1237,6 +2279,27 @@ UnitBase** unit_create_wsd_multi(void)
                               new UnitPythonCompute(S::KitFrame),
                               new UnitPythonCompute(S::QueuedDuplicate),
                               new UnitPythonCompute(S::Images),
+
+                              // Shared session
+                              new UnitPythonCompute(S::DocumentShared),
+                              new UnitPythonCompute(S::SharedRerun),
+                              new UnitPythonCompute(S::SharedOrder),
+                              new UnitPythonCompute(S::DocumentIsolated),
+                              new UnitPythonCompute(S::IsolatedWithProperty),
+                              new UnitPythonCompute(S::SharedWord),
+                              new UnitPythonCompute(S::IsolatedBesideShared),
+
+                              // Shared session: reset
+                              new UnitPythonCompute(S::SharedReset),
+                              new UnitPythonCompute(S::ResetBehindQueued),
+                              new UnitPythonCompute(S::SharedServiceReset),
+
+                              // Error cases: session start and reset
+                              new UnitPythonCompute(S::StartFails),
+                              new UnitPythonCompute(S::SharedResetFails),
+                              new UnitPythonCompute(S::SharedResetUnsupported),
+                              new UnitPythonCompute(S::SharedResetForbidden),
+                              new UnitPythonCompute(S::ResetReadOnly),
                               nullptr };
 }
 

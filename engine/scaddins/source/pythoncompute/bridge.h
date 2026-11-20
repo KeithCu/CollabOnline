@@ -49,6 +49,7 @@ struct pythoncompute_request
     int32_t codeLen;
     const char* data; /**< JSON, or null when no data argument was passed */
     int32_t dataLen;
+    int32_t shared; /**< 1 if the call asks for the document's shared session, else 0 */
 };
 
 /**
@@ -68,6 +69,20 @@ SAL_DLLPUBLIC_EXPORT void pythoncompute_set_wakeup(pythoncompute_wakeup_fn fn);
 SAL_DLLPUBLIC_EXPORT void pythoncompute_set_max_payload_bytes(int64_t nBytes);
 
 /**
+ * Mark every Ok shared result (claimed or not) to rerun on next calculation, keeping
+ * existing volatiles and listeners. Pending shared requests rerun once more after completion.
+ * Transient errors keep their retry window.
+ */
+SAL_DLLPUBLIC_EXPORT void pythoncompute_session_reset();
+
+/**
+ * Consume the one-shot recalculation flag from a shared reply with "session_reset": true.
+ * Return 1 once per accepted reset, or 0 otherwise. Further resets are ignored until idle
+ * past the retry window. Isolated replies are always ignored.
+ */
+SAL_DLLPUBLIC_EXPORT int pythoncompute_take_session_reset();
+
+/**
  * Take queued requests under SolarMutex, release it, and pass each to fn up to the hand-off
  * budget (at least one). Requeue rejected requests in order and return the delivered count.
  */
@@ -85,7 +100,8 @@ SAL_DLLPUBLIC_EXPORT void pythoncompute_reset_for_tests();
 /** Override the 1 GiB floor of the held-bytes backstop (CppUnit only). */
 SAL_DLLPUBLIC_EXPORT void pythoncompute_set_min_held_bytes_for_tests(sal_Int64 nBytes);
 
-/** Override the retry-after window for error results (CppUnit only). Clamped to >= 0 ms. */
+/** Override the retry-after window for error results and the session_reset guard (CppUnit
+ *  only). Clamped to >= 0 ms. */
 SAL_DLLPUBLIC_EXPORT void pythoncompute_set_retry_ms_for_tests(sal_Int32 retryMs);
 
 /** Number of requests waiting in the outbox (CppUnit only). */

@@ -124,6 +124,24 @@ class Dispatcher {
 		this.actionsMap['repair'] = function () {
 			app.socket.sendMessage('commandvalues command=.uno:DocumentRepair');
 		};
+		// The server drops the document's shared =PY() namespace, then runs the document's
+		// =PY() cells again. Ask first: the reset cannot be undone.
+		this.actionsMap['resetpythonsession'] = function () {
+			(app.map as any).uiManager.showYesNoButton(
+				'reset-python-session-modal',
+				_('Reset Python Session'),
+				_(
+					'Every =PY() cell of this document will run again in a new shared Python session, for everyone who has the document open. Other documents are not affected.',
+				),
+				_('Reset'),
+				_('Cancel'),
+				function () {
+					app.socket.sendMessage('resetpythonsession');
+				},
+				null,
+				true,
+			);
+		};
 
 		this.actionsMap['remotelink'] = function () {
 			app.map.fire('postMessage', { msgId: 'UI_PickLink' });

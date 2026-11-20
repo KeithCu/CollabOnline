@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <com/sun/star/beans/XPropertySet.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
 #include <com/sun/star/lang/XServiceName.hpp>
 #include <com/sun/star/sheet/XAddIn.hpp>
@@ -32,9 +33,12 @@ public:
     virtual ~ScaPythonComputeAddIn() override;
 
     // XPythonComputeFunctions
-    virtual cpo::uno::Any getPy(const css::table::CellAddress& rCallerCell, const OUString& aCode,
+    virtual cpo::uno::Any getPy(const css::table::CellAddress& rCallerCell,
+                                const cpo::uno::Reference<css::beans::XPropertySet>& xCaller,
+                                const OUString& aCode,
                                 const cpo::uno::Sequence<cpo::uno::Any>& aData) override;
     virtual cpo::uno::Any getPython(const css::table::CellAddress& rCallerCell,
+                                    const cpo::uno::Reference<css::beans::XPropertySet>& xCaller,
                                     const OUString& aCode,
                                     const cpo::uno::Sequence<cpo::uno::Any>& aData) override;
 

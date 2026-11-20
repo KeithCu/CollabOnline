@@ -252,6 +252,7 @@ const Util::UnorderedStringMap<std::string> DefAppConfig = {
     { "security.python_compute.api_key", "" },
     { "security.python_compute.timeout_secs", "60" },
     { "security.python_compute.max_payload_bytes", "16777216" },
+    { "security.python_compute.session", "isolated" },
     { "security.seccomp", "true" },
     { "security.server_signature", ENABLE_DEBUG ? "true" : "false" },
     { "server_name", "" },
@@ -522,6 +523,7 @@ bool isWsdOnlyKey(std::string_view key)
         "languagetool.api_key",
         "libretranslate.api_key",
         "logging.anonymize.anonymization_salt",
+        "security.python_compute.api_key",
         "support_key",
     };
     return std::find(std::begin(wsdOnlyKeys), std::end(wsdOnlyKeys), key) != std::end(wsdOnlyKeys);

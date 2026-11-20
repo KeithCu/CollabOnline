@@ -15,6 +15,8 @@
 #include <com/sun/star/sheet/XResultListener.hpp>
 #include <com/sun/star/sheet/ResultEvent.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
+#include <com/sun/star/table/CellAddress.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultClaim.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultHardRecalc.hpp>
 #include <cppuhelper/implbase.hxx>
 #include <sal/types.h>
@@ -27,7 +29,8 @@ namespace co::pythoncompute
 class PythonComputeVolatileResult final
     : public cppu::WeakImplHelper<css::sheet::XVolatileResult,
                                   org::collaboraoffice::sheet::XVolatileResultHardRecalc,
-                                  css::lang::XServiceInfo>
+                                  css::lang::XServiceInfo,
+                                  org::collaboraoffice::sheet::XVolatileResultClaim>
 {
 public:
     explicit PythonComputeVolatileResult(std::string sCacheKey);
@@ -58,6 +61,9 @@ public:
     virtual OUString getImplementationName() override;
     virtual bool supportsService(const OUString& ServiceName) override;
     virtual cpo::uno::Sequence<OUString> getSupportedServiceNames() override;
+
+    // XVolatileResultClaim
+    bool claim(const css::table::CellAddress& rCell) override;
 
 private:
     void notifyListeners(const cpo::uno::Any& aValue);

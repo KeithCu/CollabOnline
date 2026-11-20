@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <common/Anonymizer.hpp>
 #include <common/Common.hpp>
 #include <common/HexUtil.hpp>
 #include <common/Log.hpp>
@@ -747,6 +748,88 @@ private:
     bool _chunked = false;
 };
 
+/// Placeholder written to logs and dumps in place of redacted secrets.
+inline constexpr std::string_view HiddenValue = "<hidden>";
+
+/// Test whether name is a credential or cookie header whose value must be redacted.
+inline bool isCredentialHeader(std::string_view name)
+{
+    return Util::iequal(name, Header::Authorization) ||
+           Util::iequal(name, "Proxy-Authorization") || Util::iequal(name, Header::COOKIE) ||
+           Util::iequal(name, "Set-Cookie");
+}
+
+/// Test whether line is an HTTP request line or status line.
+inline bool isRequestOrStatusLine(std::string_view line)
+{
+    if (line.starts_with("HTTP/"))
+        return true;
+
+    const std::size_t verbEnd = line.find(' ');
+    if (verbEnd == std::string_view::npos || verbEnd == 0)
+        return false;
+    const std::size_t targetEnd = line.find(' ', verbEnd + 1);
+    return targetEnd != std::string_view::npos && targetEnd != verbEnd + 1 &&
+           line.substr(targetEnd + 1).starts_with("HTTP/");
+}
+
+/// Redact query secrets and credential header values in raw, keeping other headers and
+/// body text. When isHttp is true, also redact an unrecognised first line that compaction
+/// may have left as a fragment.
+inline std::string redactRequestForLog(std::string_view raw, bool isHttp = true)
+{
+    std::string result;
+    result.reserve(raw.size());
+    std::size_t lineBegin = 0;
+    bool firstLine = true;
+    while (lineBegin < raw.size())
+    {
+        const std::size_t newline = raw.find('\n', lineBegin);
+        const std::size_t lineEnd = newline == std::string_view::npos ? raw.size() : newline;
+        const std::string_view line = raw.substr(lineBegin, lineEnd - lineBegin);
+
+        // Strip trailing CR before inspecting the line.
+        std::string_view content = line;
+        if (!content.empty() && content.back() == '\r')
+            content.remove_suffix(1);
+
+        const std::size_t colon = content.find(':');
+        const bool credentialField =
+            colon != std::string_view::npos && isCredentialHeader(content.substr(0, colon));
+        // Compacted HTTP buffers may start mid-line. Redact a non-empty first line whole unless
+        // it is a request/status line or a complete credential field, which keeps its name and
+        // loses only its value like any later line.
+        const bool completeCredentialField = colon != 0 && credentialField;
+        const bool continuation = isHttp && firstLine && !content.empty() &&
+                                  !isRequestOrStatusLine(content) && !completeCredentialField;
+        firstLine = false;
+
+        if (continuation)
+        {
+            result += HiddenValue;
+            result.append(line.substr(content.size())); // preserve trailing CR
+        }
+        else if (credentialField)
+        {
+            // Keep the header name, colon, and leading whitespace.
+            const std::size_t valueBegin = content.find_first_not_of(" \t", colon + 1);
+            const std::size_t keep = valueBegin == std::string_view::npos ? content.size()
+                                                                         : valueBegin;
+            result.append(content.substr(0, keep));
+            result += HiddenValue;
+            result.append(line.substr(content.size())); // preserve trailing CR
+        }
+        else
+            result += Anonymizer::hideAuthorization(std::string(line));
+
+        if (newline == std::string_view::npos)
+            break;
+        result += '\n';
+        lineBegin = newline + 1;
+    }
+    return result;
+}
+
 /// An HTTP Request made over Session.
 class RequestCommon
 {
@@ -830,10 +913,22 @@ public:
 
     void dumpState(std::ostream& os, const std::string& indent = "\n  ") const
     {
-        os << indent << "http::Request: " << _version << ' ' << _verb << ' ' << _url;
+        os << indent << "http::Request: " << _version << ' ' << _verb << ' '
+           << Anonymizer::hideAuthorization(_url);
         os << indent << "\tstage: " << name(_stage);
         os << indent << "\theaders: ";
-        Util::joinPair(os, _header, indent, '\t');
+
+        // Mask credential header values while keeping header names.
+        Header::Container headers;
+        headers.reserve(_header.size());
+        for (const auto& pair : _header)
+        {
+            if (isCredentialHeader(pair.first))
+                headers.emplace_back(pair.first, std::string(HiddenValue));
+            else
+                headers.push_back(pair);
+        }
+        Util::joinPair(os, headers, indent, '\t');
     }
 
 protected:
@@ -1584,7 +1679,7 @@ public:
     std::shared_ptr<const Response> syncRequest(const Request& req, SocketPoll& poller)
     {
         LOG_TRC_S("syncRequest: " << req.getVerb() << ' ' << host() << ':' << port() << ' '
-                                  << req.getUrl());
+                                  << Anonymizer::hideAuthorization(req.getUrl()));
 
         newRequest(req, false);
         syncRequestImpl(poller);

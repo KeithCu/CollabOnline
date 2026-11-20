@@ -41,7 +41,7 @@ using namespace cpo;
 using namespace co::pythoncompute;
 
 // The kit mirrors this struct as ComputeRequest in Online's kit/PythonComputeEmitter.cpp.
-static_assert(sizeof(pythoncompute_request) == 6 * sizeof(const char*),
+static_assert(sizeof(pythoncompute_request) == 5 * sizeof(const char*) + 2 * sizeof(int32_t),
               "pythoncompute_request must match ComputeRequest in the kit");
 static_assert(offsetof(pythoncompute_request, id) == 0,
               "pythoncompute_request::id must match the kit's ComputeRequest");
@@ -55,6 +55,8 @@ static_assert(offsetof(pythoncompute_request, data) == 4 * sizeof(const char*),
               "pythoncompute_request::data must match the kit's ComputeRequest");
 static_assert(offsetof(pythoncompute_request, dataLen) == 5 * sizeof(const char*),
               "pythoncompute_request::dataLen must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, shared) == 5 * sizeof(const char*) + sizeof(int32_t),
+              "pythoncompute_request::shared must match the kit's ComputeRequest");
 
 namespace
 {
@@ -83,13 +85,20 @@ struct CacheEntry
         Pending,
         Ok,
         Error,
-        Rerun
+        Rerun ///< rerun on next call (hard recalc, repeat claim on Ok, or session reset)
     };
     unotools::WeakReference<PythonComputeVolatileResult> xVolatile;
     State eState = State::Pending;
     sal_Int16 nSheet = -1;
+    // Hard recalc or session reset arrived while pending. Finishes as Rerun.
     bool bRerunWhenDone = false;
     Clock::time_point aErrorAt; ///< when the transient error came; retry after nRetryAfterMs
+    // Shared session: set when startCompute returns this Ok result, cleared on claim.
+    bool bClaimable = false;
+    // Shared session: request ran in the shared namespace and reruns on session reset.
+    bool bShared = false;
+    // Shared session: cell already claimed this finished result. Cleared on rerun.
+    bool bClaimed = false;
 };
 
 struct DeferredNotify
@@ -111,6 +120,7 @@ struct OutItem
     OUString idKey;
     std::string code; // UTF-8
     std::string data; // JSON, empty when call has no data
+    bool bShared = false; // asks for the document's shared session
 };
 
 /** All AddIn state. Guarded by SolarMutex only. Heap allocated and never deleted, so no UNO
@@ -118,7 +128,7 @@ struct OutItem
 struct BridgeState
 {
     std::unordered_map<OUString, PendingEntry> aPending; // key: request id
-    std::unordered_map<std::string, CacheEntry> aCache; // key: SHA-256 of cell+code+data
+    std::unordered_map<std::string, CacheEntry> aCache; // key: makeCacheKey
     std::list<OutItem> aOutbox; // not yet handed to the kit; a list so requeueing cannot throw
     std::vector<DeferredNotify> aDeferredNotify;
     ImplSVEvent* pDeferredNotifyEvent = nullptr;
@@ -130,6 +140,11 @@ struct BridgeState
     sal_Int64 nMaxPayloadBytes = kDefaultMaxPayloadBytes;
     sal_Int64 nHeldBytes = 0; ///< sum of aPending nBytes
     sal_Int64 nHandedOffBytes = 0; ///< sum of aPending nBytes with bHandedOff
+    // Pending one-shot session_reset signal from a completed reply.
+    bool bSessionResetPending = false;
+    // Guards against cascading session_reset triggers until idle for nRetryAfterMs.
+    bool bHasSessionReset = false;
+    Clock::time_point aLastReply; ///< timestamp of the last reply to a pending request
 };
 
 BridgeState& state()
@@ -146,11 +161,11 @@ sal_Int64 payloadBudget(const BridgeState& s, sal_Int64 nPayloads)
     return s.nMaxPayloadBytes * nPayloads;
 }
 
-// Hash fixed-width rCell coordinates, code, NUL, and dataJson with SHA-256 to keep each entry at
-// 64 bytes. The fixed-width prefix cannot run into code bytes. JSON contains no NUL, letting the
-// NUL byte split code from data.
+// Hash fixed-width rCell coordinates, code, NUL, dataJson, and a trailing NUL when bShared
+// is true. JSON contains no NUL, separating code from dataJson and distinguishing shared
+// requests.
 std::string makeCacheKey(const css::table::CellAddress& rCell, std::string_view code,
-                         std::string_view dataJson)
+                         std::string_view dataJson, bool bShared)
 {
     comphelper::Hash aHash(comphelper::HashType::SHA256);
     const sal_Int32 aCoords[3] = { rCell.Sheet, rCell.Column, rCell.Row };
@@ -158,17 +173,18 @@ std::string makeCacheKey(const css::table::CellAddress& rCell, std::string_view 
     aHash.update(code.data(), code.size());
     aHash.update("", 1);
     aHash.update(dataJson.data(), dataJson.size());
+    if (bShared)
+        aHash.update("", 1);
     return comphelper::hashToString(aHash.finalize());
 }
 
-void notifyDeferred(void*, void*)
+// Notify listeners of reused volatiles in rNotify and clear rNotify. Acquires SolarMutex.
+void notifyRestarted(std::vector<DeferredNotify>& rNotify)
 {
-    SolarMutexGuard aSolar;
-    BridgeState& s = state();
-    s.pDeferredNotifyEvent = nullptr;
-    std::vector<DeferredNotify> aNotify;
-    aNotify.swap(s.aDeferredNotify);
-    for (const DeferredNotify& rItem : aNotify)
+    if (rNotify.empty())
+        return;
+    SolarMutexGuard aSolar; // keep SolarMutex held while dropping references
+    for (const DeferredNotify& rItem : rNotify)
     {
         if (!rItem.xVolatile.is())
             continue;
@@ -178,9 +194,20 @@ void notifyDeferred(void*, void*)
         }
         catch (...)
         {
-            SAL_WARN("scaddins.pythoncompute", "notifyDeferred: exception");
+            SAL_WARN("scaddins.pythoncompute", "notifyRestarted: exception");
         }
     }
+    rNotify.clear();
+}
+
+void notifyDeferred(void*, void*)
+{
+    SolarMutexGuard aSolar;
+    BridgeState& s = state();
+    s.pDeferredNotifyEvent = nullptr;
+    std::vector<DeferredNotify> aNotify;
+    aNotify.swap(s.aDeferredNotify);
+    notifyRestarted(aNotify);
 }
 
 // Append a slot to aDeferredNotify and post one user event. Return nullptr if VCL cannot post
@@ -212,7 +239,7 @@ void finishQuietly(const VolRef& xVol, const cpo::uno::Any& rValue)
 
 /** Marks the cache entry of a pending request. A pending entry's key is never reused: its
  *  volatile cannot lapse (aPending holds it) and its state is not Error. */
-void markCacheEntry(BridgeState& s, const std::string& cacheKey, bool bTransient)
+void markCacheEntry(BridgeState& s, const std::string& cacheKey, CacheEntry::State eDoneState)
 {
     auto it = s.aCache.find(cacheKey);
     if (it == s.aCache.end())
@@ -222,7 +249,7 @@ void markCacheEntry(BridgeState& s, const std::string& cacheKey, bool bTransient
         it->second.bRerunWhenDone = false;
         it->second.eState = CacheEntry::State::Rerun;
     }
-    else if (bTransient)
+    else if (eDoneState == CacheEntry::State::Error)
     {
         it->second.eState = CacheEntry::State::Error;
         it->second.aErrorAt = Clock::now();
@@ -269,11 +296,29 @@ void pruneCache(BridgeState& s)
     s.nPruneAt = std::max<size_t>(1, 2 * s.aCache.size());
 }
 
-// Create or reuse a volatile finished with rValue and cache it as eState.
-// Defer listener notification on reused xReuseVol to avoid re-entering Calc during interpret.
+// Ask the kit to drain the outbox and the deferred notifications. Never coalesce wakeups: a
+// drain during load or background save takes nothing and a flag would drop later wakeups.
+// Without a poll, the kit drains after load.
+void wake(BridgeState& s)
+{
+    if (!s.pWakeup || (s.aOutbox.empty() && s.aDeferredNotify.empty()))
+        return;
+    try
+    {
+        s.pWakeup();
+    }
+    catch (...)
+    {
+        SAL_WARN("scaddins.pythoncompute", "wake: wakeup function threw");
+    }
+}
+
+// Create or reuse a volatile finished with rValue and cache it as eState. Defer listener
+// notification on a reused hard-recalc or shared-session rerun xReuseVol to avoid re-entering
+// Calc during interpret.
 VolRef finishedResult(BridgeState& s, const std::string& cacheKey, sal_Int16 nSheet,
                       const VolRef& xReuseVol, const cpo::uno::Any& rValue,
-                      CacheEntry::State eState)
+                      CacheEntry::State eState, bool bShared = false)
 {
     VolRef xVol = xReuseVol;
     if (xVol.is())
@@ -294,25 +339,11 @@ VolRef finishedResult(BridgeState& s, const std::string& cacheKey, sal_Int16 nSh
     e.xVolatile = xVol.get();
     e.eState = eState;
     e.nSheet = nSheet;
+    e.bShared = bShared;
     e.aErrorAt = Clock::now();
+    if (xReuseVol.is())
+        wake(s); // kit drain notifies listeners
     return xVol;
-}
-
-// Ask the kit to drain the outbox. Never coalesce wakeups: a drain during load or background
-// save takes nothing and a flag would drop later wakeups. Without a poll, the kit drains after
-// load.
-void wake(BridgeState& s)
-{
-    if (!s.pWakeup || s.aOutbox.empty())
-        return;
-    try
-    {
-        s.pWakeup();
-    }
-    catch (...)
-    {
-        SAL_WARN("scaddins.pythoncompute", "wake: wakeup function threw");
-    }
 }
 } // namespace
 
@@ -331,15 +362,49 @@ extern "C" SAL_DLLPUBLIC_EXPORT void pythoncompute_set_max_payload_bytes(int64_t
     state().nMaxPayloadBytes = nBytes > 0 ? nBytes : kDefaultMaxPayloadBytes;
 }
 
+extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_session_reset()
+{
+    SolarMutexGuard aSolar;
+    BridgeState& s = state();
+    const bool bRun = s.bSessionResetPending;
+    s.bSessionResetPending = false;
+    return bRun ? 1 : 0;
+}
+
+extern "C" SAL_DLLPUBLIC_EXPORT void pythoncompute_session_reset()
+{
+    SolarMutexGuard aSolar;
+    BridgeState& s = state();
+    // Mark Ok shared entries to rerun in the same volatile (keeping listeners).
+    // Pending shared entries rerun after completion. Transient errors keep their retry window.
+    for (auto& rItem : s.aCache)
+    {
+        CacheEntry& rEntry = rItem.second;
+        if (!rEntry.bShared)
+            continue;
+        if (rEntry.eState == CacheEntry::State::Ok)
+        {
+            rEntry.eState = CacheEntry::State::Rerun;
+            rEntry.bClaimable = false;
+        }
+        else if (rEntry.eState == CacheEntry::State::Pending)
+            rEntry.bRerunWhenDone = true;
+    }
+}
+
 extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_request_fn fn,
                                                                 void* userdata)
 {
     if (!fn)
         return 0;
     std::list<OutItem> aBatch;
+    std::vector<DeferredNotify> aNotify;
     {
         SolarMutexGuard aSolar;
         BridgeState& s = state();
+        // Deliver deferred #BUSY! notifications after handing off requests, outside
+        // interpretation, before replies can arrive. The posted event handles any remainder.
+        aNotify.swap(s.aDeferredNotify);
         // Hand off what fits the budget, oldest first; reserve it now.
         const sal_Int64 nBudget = payloadBudget(s, kHandedOffPayloads);
         while (!s.aOutbox.empty())
@@ -376,6 +441,7 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_re
                 static_cast<int32_t>(itRest->code.size()),
                 itRest->data.empty() ? nullptr : itRest->data.data(),
                 static_cast<int32_t>(itRest->data.size()),
+                itRest->bShared ? 1 : 0
             };
             assert(aRequest.idLen >= 0 && aRequest.codeLen >= 0 && aRequest.dataLen >= 0);
             nOk = fn(userdata, &aRequest);
@@ -389,7 +455,10 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_re
         ++nDelivered;
     }
     if (itRest == aBatch.end())
+    {
+        notifyRestarted(aNotify);
         return nDelivered;
+    }
 
     // Not delivered: release their reservation and put them back in order, ahead of
     // anything queued meanwhile. Splicing cannot throw.
@@ -410,6 +479,7 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_re
         ++it;
     }
     s.aOutbox.splice(s.aOutbox.begin(), aRest);
+    notifyRestarted(aNotify);
     return nDelivered;
 }
 
@@ -422,14 +492,13 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_complete(const char* jsonUtf8,
     const std::string_view json(jsonUtf8, static_cast<size_t>(len));
 
     VolRef xVol;
-    OUString sId; // populated once "id" is read for cleanup in the catch block
+    OUString sId; // populated once the reply is parsed, for cleanup in the catch block
     try
     {
-        cpo::uno::Any aResult;
-        OUString sErr;
         // Skip conversion and image decoding unless the reply id is still pending.
         const auto isPending = [&s](const OUString& rId) { return s.aPending.contains(rId); };
-        const ResultKind eKind = jsonResultToAny(json, aResult, sErr, &sId, isPending);
+        const ReplyResult aReply = jsonResultToAny(json, isPending);
+        sId = aReply.sId;
         if (sId.isEmpty())
         {
             SAL_INFO("scaddins.pythoncompute", "complete: invalid body bytes=" << len);
@@ -441,17 +510,43 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_complete(const char* jsonUtf8,
             SAL_INFO("scaddins.pythoncompute", "complete: unknown or late id=[" << sId << ']');
             return 0;
         }
+        s.aLastReply = Clock::now();
         xVol = it->second.xVolatile;
         const std::string cacheKey = it->second.cacheKey;
 
-        if (!sErr.isEmpty())
+        if (!aReply.sError.isEmpty())
             SAL_INFO("scaddins.pythoncompute",
-                     "complete: detail=[" << sErr << "] id=[" << sId << ']');
+                     "complete: detail=[" << aReply.sError << "] id=[" << sId << ']');
+
+        // Accept one service-side session reset for a shared request, then ignore further
+        // resets until requests go idle (reset in startCompute) to prevent reset loops.
+        if (aReply.bSessionReset)
+        {
+            const auto itCache = s.aCache.find(cacheKey);
+            if (!s.bHasSessionReset && itCache != s.aCache.end() && itCache->second.bShared)
+            {
+                s.bHasSessionReset = true;
+                s.bSessionResetPending = true;
+                SAL_INFO("scaddins.pythoncompute",
+                         "complete: service session reset; the document's =PY() cells will run "
+                         "again id=["
+                             << sId << ']');
+            }
+            else
+            {
+                SAL_INFO("scaddins.pythoncompute",
+                         "complete: service session reset ignored: isolated request, or before "
+                         "the requests idled id=["
+                             << sId << ']');
+            }
+        }
 
         // State first, finish last: listeners may re-enter getPy().
         erasePending(s, it);
-        markCacheEntry(s, cacheKey, eKind == ResultKind::TransientError);
-        finishQuietly(xVol, aResult);
+        markCacheEntry(s, cacheKey,
+                       aReply.eKind == ResultKind::TransientError ? CacheEntry::State::Error
+                                                                  : CacheEntry::State::Ok);
+        finishQuietly(xVol, aReply.aValue);
         wake(s); // the result freed hand-off room for waiting requests
         return 1;
     }
@@ -462,8 +557,9 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_complete(const char* jsonUtf8,
         auto it = s.aPending.find(sId);
         if (it != s.aPending.end())
         {
+            s.aLastReply = Clock::now();
             xVol = it->second.xVolatile;
-            markCacheEntry(s, it->second.cacheKey, true);
+            markCacheEntry(s, it->second.cacheKey, CacheEntry::State::Error);
             erasePending(s, it);
         }
         if (xVol.is())
@@ -499,6 +595,9 @@ extern "C" SAL_DLLPUBLIC_EXPORT void pythoncompute_reset_for_tests()
     s.nMaxPayloadBytes = kDefaultMaxPayloadBytes;
     s.nHeldBytes = 0;
     s.nHandedOffBytes = 0;
+    s.bSessionResetPending = false;
+    s.bHasSessionReset = false;
+    s.aLastReply = Clock::time_point();
     for (const VolRef& xVol : aToFinish)
         finishQuietly(xVol, makeFormulaErrorAny(FormulaError::NotAvailable));
 }
@@ -523,6 +622,14 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_queued_count_for_tests()
 
 namespace co::pythoncompute
 {
+SessionConfig sessionConfig()
+{
+    const char* pSession = std::getenv("COOL_PYTHON_COMPUTE_SESSION");
+    if (pSession && std::string_view(pSession) == "document")
+        return SessionConfig::Document;
+    return SessionConfig::Isolated;
+}
+
 void invalidateForHardRecalc(const PythonComputeVolatileResult* pVol, sal_Int16 nSheet)
 {
     SolarMutexGuard aSolar;
@@ -538,39 +645,52 @@ void invalidateForHardRecalc(const PythonComputeVolatileResult* pVol, sal_Int16 
     if (it->second.eState == CacheEntry::State::Pending)
         it->second.bRerunWhenDone = true;
     else
+    {
         it->second.eState = CacheEntry::State::Rerun;
+        it->second.bClaimable = false;
+    }
 }
 
 VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sCode,
-                    const cpo::uno::Sequence<cpo::uno::Any>& aData)
+                    const cpo::uno::Sequence<cpo::uno::Any>& aData, bool bShared)
 {
     SolarMutexGuard aSolar;
     BridgeState& s = state();
 
     std::string code(OUStringToOString(sCode, RTL_TEXTENCODING_UTF8));
     std::string dataJson = buildDataJson(aData);
-    const std::string cacheKey = makeCacheKey(rCell, code, dataJson);
+    // "shared" is part of the key: switching the property makes the cell a new request.
+    const std::string cacheKey = makeCacheKey(rCell, code, dataJson, bShared);
     const auto now = Clock::now();
+    // Set before load only by a brokering kit with python compute enabled.
+    // Without it, return Blocked instead of leaving the cell #BUSY! forever.
+    const bool bBrokered = std::getenv("COOL_PYTHON_COMPUTE") != nullptr;
 
     VolRef xReuseVol;
     auto itCache = s.aCache.find(cacheKey);
     if (itCache != s.aCache.end())
     {
-        VolRef xVol = itCache->second.xVolatile.get();
+        CacheEntry& rEntry = itCache->second;
+        VolRef xVol = rEntry.xVolatile.get();
         if (xVol.is())
         {
-            if (itCache->second.eState == CacheEntry::State::Rerun)
+            // Reuse the volatile on Rerun to keep Calc's existing listener attached.
+            if (rEntry.eState == CacheEntry::State::Rerun)
             {
                 xReuseVol = std::move(xVol);
             }
             else
             {
                 const bool bRetry
-                    = itCache->second.eState == CacheEntry::State::Error
-                      && now >= itCache->second.aErrorAt
-                                    + std::chrono::milliseconds(s.nRetryAfterMs);
+                    = rEntry.eState == CacheEntry::State::Error
+                      && now >= rEntry.aErrorAt + std::chrono::milliseconds(s.nRetryAfterMs);
                 if (!bRetry)
+                {
+                    // Only an Ok result of a brokered shared request is claimable (claimResult()).
+                    rEntry.bClaimable
+                        = bShared && bBrokered && rEntry.eState == CacheEntry::State::Ok;
                     return xVol; // same cell and params -> same object (AddIn.idl)
+                }
                 s.aCache.erase(itCache); // transient error whose window passed
             }
         }
@@ -578,10 +698,7 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
             s.aCache.erase(itCache); // lapsed weak reference
     }
 
-    // Only a kit built to broker =PY() with security.python_compute.enable on sets this
-    // (before any load); without it (feature off, desktop, mobile, Online built without python
-    // compute) a request would stay #BUSY! forever.
-    if (!std::getenv("COOL_PYTHON_COMPUTE"))
+    if (!bBrokered)
         return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
                               makeFormulaErrorAny(FormulaError::Blocked), CacheEntry::State::Ok);
 
@@ -593,7 +710,8 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
         SAL_INFO("scaddins.pythoncompute",
                  "startCompute: request " << nBytes << " bytes over max_payload_bytes");
         return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
-                              makeFormulaErrorAny(FormulaError::NoValue), CacheEntry::State::Error);
+                              makeFormulaErrorAny(FormulaError::NoValue), CacheEntry::State::Error,
+                              bShared);
     }
 
     const sal_Int64 nHeldBytes = nBytes + kRequestOverheadBytes;
@@ -604,13 +722,17 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
                                                << " request bytes held; refused");
         return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
                               makeFormulaErrorAny(FormulaError::NotAvailable),
-                              CacheEntry::State::Error);
+                              CacheEntry::State::Error, bShared);
     }
 
     const bool bReusing = xReuseVol.is();
     VolRef xVol
         = bReusing ? std::move(xReuseVol) : VolRef(new PythonComputeVolatileResult(cacheKey));
     const OUString sId = "py-" + OUString::number(++s.nRequestSeq);
+
+    // Clear the session_reset guard after being idle for the full retry window.
+    if (s.aPending.empty() && now >= s.aLastReply + std::chrono::milliseconds(s.nRetryAfterMs))
+        s.bHasSessionReset = false;
 
     // Publish cache and pending, then queue last; roll back on any throw.
     if (!bReusing)
@@ -619,7 +741,7 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
     {
         s.aPending.emplace(sId, PendingEntry{ xVol, cacheKey, nHeldBytes });
         s.nHeldBytes += nHeldBytes;
-        s.aOutbox.push_back(OutItem{ sId, std::move(code), std::move(dataJson) });
+        s.aOutbox.push_back(OutItem{ sId, std::move(code), std::move(dataJson), bShared });
         if (bReusing)
         {
             DeferredNotify* pSlot = queueDeferredNotifySlot(s, xVol);
@@ -627,6 +749,10 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
             e.eState = CacheEntry::State::Pending;
             e.nSheet = rCell.Sheet;
             e.bRerunWhenDone = false;
+            e.bShared = bShared;
+            // Reset claim state for the rerun.
+            e.bClaimable = false;
+            e.bClaimed = false;
             const sal_uInt64 nGen = xVol->reopenForRerun();
             if (pSlot)
                 pSlot->nGeneration = nGen;
@@ -637,6 +763,7 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
             e = CacheEntry();
             e.xVolatile = xVol.get();
             e.nSheet = rCell.Sheet;
+            e.bShared = bShared;
         }
     }
     catch (...)
@@ -650,6 +777,25 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
     SAL_INFO("scaddins.pythoncompute", "startCompute: queued id=[" << sId << ']');
     wake(s);
     return xVol;
+}
+
+bool claimResult(const VolRef& xVol)
+{
+    SolarMutexGuard aSolar;
+    BridgeState& s = state();
+    if (!xVol.is())
+        return false;
+    // Only a finished result returned by the preceding startCompute() call is claimable.
+    auto it = s.aCache.find(xVol->cacheKey());
+    if (it == s.aCache.end() || it->second.xVolatile.get() != xVol
+        || !std::exchange(it->second.bClaimable, false))
+        return false;
+    // First claim absorbs the arrival recalculation. A second claim marks the entry Rerun
+    // for Calc's follow-up call.
+    if (!std::exchange(it->second.bClaimed, true))
+        return false;
+    it->second.eState = CacheEntry::State::Rerun;
+    return true;
 }
 } // namespace co::pythoncompute
 

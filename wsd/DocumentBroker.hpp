@@ -48,6 +48,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -673,6 +674,14 @@ public:
     /// A =PY() request from the kit. Broker thread. POSTs it to the compute service, or
     /// queues it; the result goes back to the kit as a document-level frame.
     void handlePythonComputeRequest(const std::shared_ptr<Message>& payload);
+
+    /// Notify every view that the document has an active shared =PY() session.
+    void notifyPythonSessionActive();
+
+    /// Reset the shared =PY() session after prior requests, then tell the kit to recalculate
+    /// =PY() cells. Send an error frame to session on refusal or failure (a closing document
+    /// answers kind=failed, or drops a queued reset silently).
+    void resetPythonSession(const std::shared_ptr<ClientSession>& session);
 #endif
 
     /// Returns true when the given access token belongs to a live session of
@@ -2576,23 +2585,51 @@ private:
         std::string body;
         std::string contentType;
         int timeoutSec;
+        bool shared = false; ///< runs in the document's shared session
+        bool reset = false; ///< a session reset, not a request
     };
-    std::unordered_map<std::string, std::weak_ptr<http::Session>> _pythonComputeInFlight;
+    struct PythonComputeInFlight
+    {
+        std::weak_ptr<http::Session> session;
+        bool shared = false; ///< a shared-session request
+    };
+    /// Key: the request id.
+    std::unordered_map<std::string, PythonComputeInFlight> _pythonComputeInFlight;
     std::deque<PythonComputeQueued> _pythonComputeQueue;
     std::unordered_set<std::string> _pythonComputeQueuedIds; ///< ids in _pythonComputeQueue
+    /// Random hex session id created on the first shared request, or empty if none.
+    /// Never derived from the docKey.
+    std::string _pythonComputeSessionId;
+    /// True once views have been notified of an active shared session.
+    bool _pythonComputeSessionActive = false;
+    /// View that requested the queued or in-flight session reset.
+    std::optional<std::weak_ptr<ClientSession>> _pythonComputeReset;
+    /// HTTP session for an in-flight reset, expired when none is active.
+    std::weak_ptr<http::Session> _pythonComputeResetInFlight;
+    /// Re-entrancy guard for drainPythonComputeQueue() when a failed start retries draining.
+    bool _pythonComputeDraining = false;
 
 #if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
+    /// Test whether a request can start now: under the 8 in-flight limit, and for shared
+    /// requests or resets, no other shared request or reset in flight.
+    bool canStartPythonCompute(bool shared) const;
     void startPythonCompute(std::string id, std::string multipartBody, std::string contentType,
-                            int timeoutSec);
+                            int timeoutSec, bool shared);
     /// Count requests in flight, pruning entries whose expired session no longer holds a slot.
     std::size_t pythonComputeInFlight();
     /// Free the slot of \p id if \p session still owns it, then drain the queue.
     void finishPythonCompute(const std::string& id, const std::weak_ptr<http::Session>& session);
-    /// Start queued requests, oldest first, while a slot is free.
+    /// Start every queued entry that may start now, first in, first out within each class.
     void drainPythonComputeQueue();
+    void startPythonComputeReset();
+    /// Complete a session reset: send failKind to the requesting view on failure, or tell the
+    /// kit to recalculate after HTTP 200 with {"status":"ok"}.
+    void finishPythonComputeReset(int status, const std::string& body,
+                                  std::string_view failKind = "failed");
     void replyPythonComputeError(const std::string& id, const std::string& error);
-    /// Cancels every request; called when teardown starts.
-    void shutdownPythonCompute();
+    /// Cancel every queued and in-flight request during teardown. When endSession is true,
+    /// also reset the shared session on the service.
+    void shutdownPythonCompute(bool endSession);
 #endif
 
     /// The current CheckFileInfo request, if any.

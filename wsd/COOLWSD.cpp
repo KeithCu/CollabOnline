@@ -2477,6 +2477,17 @@ void COOLWSD::innerInitialize(Poco::Util::Application& self)
         setenv("ENABLE_WEBSOCKET_URP", enableWebsocketURP ? "true" : "false", 1);
     }
 
+#if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
+    if (ConfigUtil::getConfigValue<bool>(conf, "security.python_compute.enable", false))
+    {
+        const std::string session = ConfigUtil::getConfigValue<std::string>(
+            conf, "security.python_compute.session", "isolated");
+        if (session != "isolated" && session != "document")
+            LOG_WRN("Invalid security.python_compute.session ["
+                    << session << "], expected isolated or document. Using isolated.");
+    }
+#endif
+
     {
         std::string proto = ConfigUtil::getConfigValue<std::string>(conf, "net.proto", "");
         if (Util::iequal(proto, "ipv4"))

@@ -47,6 +47,7 @@
 #include <net/HttpServer.hpp>
 #include <net/HttpHelper.hpp>
 #include <net/Socket.hpp>
+#include <net/Uri.hpp>
 #include <net/WebSocketHandler.hpp>
 #include <wsd/COOLWSD.hpp>
 #include <wsd/CacheUtil.hpp>
@@ -104,6 +105,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1182,7 +1184,7 @@ void DocumentBroker::pollThread()
 
 #if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
     // Teardown starts: cancel =PY() POSTs so their sockets do not outlive the document.
-    shutdownPythonCompute();
+    shutdownPythonCompute(false);
 #endif
 
     if (_childProcess && _sessions.empty())
@@ -1302,8 +1304,9 @@ void DocumentBroker::pollThread()
     terminateChild(_closeReason);
 
 #if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
-    // The unlock and flush loops above still polled: cancel anything they let in.
-    shutdownPythonCompute();
+    // The unlock and flush loops above still polled: cancel anything they let in, then end the
+    // shared session.
+    shutdownPythonCompute(true);
 #endif
 
     // Stop to mark it done and cleanup.
@@ -1354,7 +1357,7 @@ DocumentBroker::~DocumentBroker()
     _poll->joinThread();
 
 #if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
-    LOG_ASSERT_MSG(_pythonComputeInFlight.empty(),
+    LOG_ASSERT_MSG(_pythonComputeInFlight.empty() && _pythonComputeResetInFlight.expired(),
                    "shutdownPythonCompute cancels every =PY() POST, and none starts after it");
 #endif
 
@@ -6292,6 +6295,10 @@ std::size_t DocumentBroker::addSession(const std::shared_ptr<ClientSession>& ses
         _sessions.emplace(session->getId(), session);
         session->setState(ClientSession::SessionState::LOADING);
 
+        // Notify joining views if the document already has an active shared =PY() session.
+        if (_pythonComputeSessionActive)
+            session->sendTextFrame("pythonsessionactive:");
+
         // The document has a view again from the moment this session joins.
         setDetached(false);
 
@@ -7251,6 +7258,63 @@ constexpr int DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS = 60;
 constexpr int PYTHON_COMPUTE_HTTP_TIMEOUT_SLACK_SECS = 5;
 /// Default of security.python_compute.max_payload_bytes, also used for a value <= 0.
 constexpr int DEFAULT_PYTHON_COMPUTE_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+constexpr std::string_view DEFAULT_PYTHON_COMPUTE_URL = "http://localhost:8000/v1/execute";
+
+std::string pythonComputeUrl()
+{
+    return ConfigUtil::getConfigValue<std::string>("security.python_compute.url",
+                                                   std::string(DEFAULT_PYTHON_COMPUTE_URL));
+}
+
+// Test whether a request should use this document's shared session. Requires
+// security.python_compute.session == "document" and asked == true (shared=1).
+// Any other setting falls back to isolated. Asking only selects this document's session.
+bool isPythonComputeRequestShared(bool asked)
+{
+    const std::string session
+        = ConfigUtil::getConfigValue<std::string>("security.python_compute.session", "isolated");
+    return asked && session == "document";
+}
+
+// Build the /session/reset URL for sessionId by replacing a trailing /execute in executeUrl.
+// Return nullopt if executeUrl is malformed, lacks trailing /execute, targets a forbidden
+// KIT host, or fails http::Session URI/port validation.
+std::optional<std::string> pythonComputeResetUrl(const std::string& executeUrl,
+                                                 const std::string& sessionId)
+try
+{
+    static constexpr std::string_view execute = "/execute";
+    Poco::URI uri(executeUrl);
+    const std::string path = uri.getPath();
+    if (!path.ends_with(execute) || HostUtil::isForbiddenKitHost(uri.getHost()))
+        return std::nullopt;
+    uri.setPath(path.substr(0, path.size() - execute.size()) + "/session/reset");
+    uri.addQueryParameter("session_id", sessionId);
+    const std::string resetUrl = uri.toString();
+    // Match http::Session::create's URI and port checks to reject bad URLs up front.
+    std::string scheme;
+    std::string host;
+    std::string port;
+    if (!net::parseUri(resetUrl, scheme, host, port))
+        return std::nullopt;
+    if (!port.empty())
+    {
+        const auto [portNumber, success] = NumUtil::i32FromString(port);
+        if (!success || portNumber <= 0)
+            return std::nullopt;
+    }
+    return resetUrl;
+}
+catch (const Poco::Exception&)
+{
+    return std::nullopt;
+}
+
+// Test whether security.python_compute.url yields a usable reset endpoint.
+bool hasPythonComputeResetEndpoint()
+{
+    return pythonComputeResetUrl(pythonComputeUrl(), std::string()).has_value();
+}
 
 int pythonComputeMaxPayload()
 {
@@ -7264,6 +7328,65 @@ int pythonComputeTimeoutSec()
     const int secs = ConfigUtil::getConfigValue<int>("security.python_compute.timeout_secs",
                                                      DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS);
     return secs > 0 ? secs : DEFAULT_PYTHON_COMPUTE_TIMEOUT_SECS;
+}
+
+// Create a one-shot HTTP session and POST request to reset sessionId (no retries).
+// onDone receives the session, HTTP status (0 if there was no reply), and body.
+// Return nullopt without calling onDone if no usable reset endpoint exists.
+std::optional<std::pair<std::shared_ptr<http::Session>, http::Request>> makePythonComputeReset(
+    const std::string& sessionId,
+    const std::function<void(const std::shared_ptr<http::Session>&, int, const std::string&)>&
+        onDone)
+{
+    const std::string url = pythonComputeUrl();
+    const std::optional<std::string> resetUrl = pythonComputeResetUrl(url, sessionId);
+    if (!resetUrl)
+    {
+        static std::atomic<bool> logged(false);
+        if (!logged.exchange(true))
+            LOG_WRN("Python compute: the url has no usable reset endpoint (its path does not end "
+                    "in /execute, its host is not in the KIT allowlist, or http::Session cannot "
+                    "parse it), so shared sessions are not reset; the service drops them when "
+                    "idle. url ["
+                    << Anonymizer::anonymizeUrl(url) << ']');
+        return std::nullopt;
+    }
+    Poco::URI uri;
+    try
+    {
+        uri = Poco::URI(*resetUrl);
+    }
+    catch (const Poco::Exception&)
+    {
+        // Do not log the exception text because it can embed sessionId.
+        return std::nullopt;
+    }
+    std::shared_ptr<http::Session> httpSession = http::Session::create(*resetUrl);
+    if (!httpSession)
+        return std::nullopt;
+    httpSession->setTimeout(std::chrono::seconds(pythonComputeTimeoutSec()));
+    httpSession->setFinishedHandler(
+        [onDone](const std::shared_ptr<http::Session>& session)
+        {
+            const std::shared_ptr<const http::Response> response = session->response();
+            if (response && response->state() == http::Response::State::Complete)
+                onDone(session, static_cast<int>(response->statusLine().statusCode()),
+                       response->getBody());
+            else
+                onDone(session, 0, std::string());
+        });
+    httpSession->setConnectFailHandler([onDone](const std::shared_ptr<http::Session>& session)
+                                       { onDone(session, 0, std::string()); });
+
+    http::Request request(uri.getPathAndQuery(), http::Request::VERB_POST);
+    const std::string apiKey =
+        ConfigUtil::getConfigValue<std::string>("security.python_compute.api_key", "");
+    if (!apiKey.empty())
+        request.set("Authorization", "Bearer " + apiKey);
+    request.setBody(std::string());
+    LOG_INF("Python compute: POST session reset to "
+            << Anonymizer::anonymizeUrl(*resetUrl));
+    return std::pair(std::move(httpSession), std::move(request));
 }
 
 /// Strict UTF-8, as the AddIn decodes it: no overlong, surrogate or >U+10FFFF sequences.
@@ -7311,11 +7434,12 @@ struct PythonComputeFrame
 {
     std::string_view id;
     std::vector<PythonComputePart> parts;
+    bool shared = false; // shared=1: request asks for the document's shared session
 };
 
-// Parse a kit frame ("pythoncompute: id=<n> <part>=<n> ...\n", then the id and part bytes in
-// header order). Return nullopt on unknown or repeated parts, missing, empty, oversized, or
-// non-UTF-8 id, or lengths not matching the payload.
+// Parse a kit frame ("pythoncompute: id=<n> <part>=<n> ... [shared=1]\n", then id and part
+// bytes in header order). shared=1 has no part. Return nullopt on unknown or repeated parts,
+// missing, empty, oversized, or non-UTF-8 id, or mismatched lengths.
 std::optional<PythonComputeFrame> parsePythonComputeFrame(const Message& payload)
 {
     std::string_view rest(payload.data().data(), payload.data().size());
@@ -7332,6 +7456,13 @@ std::optional<PythonComputeFrame> parsePythonComputeFrame(const Message& payload
         std::string name, value;
         if (!COOLProtocol::parseNameValuePair(tokens[i], name, value))
             return std::nullopt;
+        if (name == "shared")
+        {
+            if (value != "1" || frame.shared)
+                return std::nullopt;
+            frame.shared = true;
+            continue;
+        }
         // Require plain decimal digits with no sign, space, or trailing text.
         std::size_t end = 0;
         const auto [length, state] = NumUtil::parseStrToUint64(value, end);
@@ -7444,7 +7575,7 @@ void DocumentBroker::handlePythonComputeRequest(const std::shared_ptr<Message>& 
 
         // Drop repeated ids without a reply: replying would finish the request the AddIn awaits.
         const auto itInFlight = _pythonComputeInFlight.find(requestId);
-        if ((itInFlight != _pythonComputeInFlight.end() && !itInFlight->second.expired())
+        if ((itInFlight != _pythonComputeInFlight.end() && !itInFlight->second.session.expired())
             || _pythonComputeQueuedIds.contains(requestId))
         {
             LOG_WRN("Python compute: id in flight or queued; dropped id=[" << requestId << ']');
@@ -7484,11 +7615,13 @@ void DocumentBroker::handlePythonComputeRequest(const std::shared_ptr<Message>& 
         frame->parts.insert(frame->parts.begin(),
                             PythonComputePart{ "meta", PYTHON_COMPUTE_META_TYPE, meta });
         PythonComputeMultipart multipart = buildPythonComputeMultipart(frame->parts);
+        const bool shared = isPythonComputeRequestShared(frame->shared);
         LOG_DBG("Python compute: accepted id=[" << requestId << "] queue="
                                                 << _pythonComputeQueue.size() + 1);
         _pythonComputeQueuedIds.insert(requestId);
         _pythonComputeQueue.push_back(PythonComputeQueued{
-            requestId, std::move(multipart.body), std::move(multipart.contentType), timeoutSec });
+            requestId, std::move(multipart.body), std::move(multipart.contentType), timeoutSec,
+            shared });
         drainPythonComputeQueue();
     }
     catch (const std::exception& ex)
@@ -7500,22 +7633,21 @@ void DocumentBroker::handlePythonComputeRequest(const std::shared_ptr<Message>& 
 }
 
 void DocumentBroker::startPythonCompute(std::string id, std::string multipartBody,
-                                        std::string contentType, int timeoutSec)
+                                        std::string contentType, int timeoutSec, bool shared)
 {
     ASSERT_CORRECT_THREAD();
     if (_stop)
         return;
     try
     {
-        const std::string url = ConfigUtil::getConfigValue<std::string>(
-            "security.python_compute.url", "http://localhost:8000/v1/execute");
+        const std::string url = pythonComputeUrl();
         if (url.empty())
         {
             replyPythonComputeError(id, "python_compute.url is empty");
             return;
         }
 
-        const Poco::URI uri(url); // throws on a malformed URL
+        Poco::URI uri(url); // throws on a malformed URL
         if (HostUtil::isForbiddenKitHost(uri.getHost()))
         {
             LOG_WRN("Rejected python compute request to host not in KIT allowlist ["
@@ -7526,11 +7658,27 @@ void DocumentBroker::startPythonCompute(std::string id, std::string multipartBod
             return;
         }
 
+        // Generate and hold sessionId in coolwsd only. The kit never sees or supplies it.
+        std::string sessionId;
+        if (shared)
+        {
+            sessionId = _pythonComputeSessionId;
+            if (sessionId.empty())
+                sessionId = "cool-" + Util::rng::getHexString(32);
+            uri.addQueryParameter("session_id", sessionId);
+        }
+
         std::shared_ptr<http::Session> httpSession = http::Session::create(url);
         if (!httpSession)
         {
             replyPythonComputeError(id, "Failed to create HTTP session");
             return;
+        }
+        // Activate the shared session and notify views only after HTTP session creation succeeds.
+        if (shared && _pythonComputeSessionId.empty())
+        {
+            _pythonComputeSessionId = std::move(sessionId);
+            notifyPythonSessionActive();
         }
         const std::int64_t httpTimeoutSec
             = static_cast<std::int64_t>(timeoutSec) + PYTHON_COMPUTE_HTTP_TIMEOUT_SLACK_SECS;
@@ -7650,12 +7798,14 @@ void DocumentBroker::startPythonCompute(std::string id, std::string multipartBod
             httpRequest.set("Authorization", "Bearer " + apiKey);
         httpRequest.setBody(std::move(multipartBody), std::move(contentType));
 
+        const std::size_t inFlight = pythonComputeInFlight();
         LOG_INF("Python compute: POST id=[" << id << "] timeoutSec=" << timeoutSec
                                             << " httpTimeoutSec=" << httpTimeoutSec
                                             << " auth=" << (apiKey.empty() ? "no" : "yes")
-                                            << " inFlight=" << _pythonComputeInFlight.size() + 1
+                                            << " shared=" << (shared ? "yes" : "no")
+                                            << " inFlight=" << inFlight + 1
                                             << " to " << Anonymizer::anonymizeUrl(url));
-        _pythonComputeInFlight[id] = httpSession;
+        _pythonComputeInFlight[id] = PythonComputeInFlight{ httpSession, shared };
         // Single attempt: formula execution is not idempotent.
         if (!httpSession->asyncRequest(httpRequest, _poll))
         {
@@ -7673,6 +7823,8 @@ void DocumentBroker::startPythonCompute(std::string id, std::string multipartBod
         LOG_ERR("Python compute: POST failed id=[" << id << "]: " << ex.what());
         _pythonComputeInFlight.erase(id);
         replyPythonComputeError(id, "Python compute request failed");
+        // Drain again after a failed start to give queued requests the freed slot.
+        drainPythonComputeQueue();
     }
 }
 
@@ -7681,7 +7833,7 @@ std::size_t DocumentBroker::pythonComputeInFlight()
     ASSERT_CORRECT_THREAD();
     for (auto it = _pythonComputeInFlight.begin(); it != _pythonComputeInFlight.end();)
     {
-        if (!it->second.expired())
+        if (!it->second.session.expired())
         {
             ++it;
             continue;
@@ -7689,7 +7841,21 @@ std::size_t DocumentBroker::pythonComputeInFlight()
         LOG_INF("Python compute: session gone, slot freed id=[" << it->first << ']');
         it = _pythonComputeInFlight.erase(it);
     }
-    return _pythonComputeInFlight.size();
+    return _pythonComputeInFlight.size() + (_pythonComputeResetInFlight.expired() ? 0 : 1);
+}
+
+bool DocumentBroker::canStartPythonCompute(bool shared) const
+{
+    ASSERT_CORRECT_THREAD();
+    const bool resetInFlight = !_pythonComputeResetInFlight.expired();
+    if (_pythonComputeInFlight.size() + (resetInFlight ? 1 : 0) >= MAX_PYTHON_COMPUTE_IN_FLIGHT)
+        return false;
+    // Serialize shared requests and resets one at a time to preserve Calc order and avoid
+    // burning timeouts queued at the service. Isolated requests run concurrently.
+    return !shared
+           || (!resetInFlight
+               && std::none_of(_pythonComputeInFlight.begin(), _pythonComputeInFlight.end(),
+                               [](const auto& it) { return it.second.shared; }));
 }
 
 void DocumentBroker::finishPythonCompute(const std::string& id,
@@ -7698,8 +7864,8 @@ void DocumentBroker::finishPythonCompute(const std::string& id,
     ASSERT_CORRECT_THREAD();
     // Keep the slot if a newer session reused id after the old session expired.
     const auto it = _pythonComputeInFlight.find(id);
-    if (it != _pythonComputeInFlight.end() && !it->second.owner_before(session)
-        && !session.owner_before(it->second))
+    if (it != _pythonComputeInFlight.end() && !it->second.session.owner_before(session)
+        && !session.owner_before(it->second.session))
         _pythonComputeInFlight.erase(it);
     drainPythonComputeQueue();
 }
@@ -7707,32 +7873,271 @@ void DocumentBroker::finishPythonCompute(const std::string& id,
 void DocumentBroker::drainPythonComputeQueue()
 {
     ASSERT_CORRECT_THREAD();
-    while (pythonComputeInFlight() < MAX_PYTHON_COMPUTE_IN_FLIGHT
-           && !_pythonComputeQueue.empty() && !_stop)
+    // Prune expired sessions before checking slot availability.
+    pythonComputeInFlight();
+    // Skip re-entrant drains from failed starts. The active loop sees the freed slot next.
+    if (_pythonComputeDraining)
+        return;
+    _pythonComputeDraining = true;
+    struct ResetDraining
     {
-        PythonComputeQueued next = std::move(_pythonComputeQueue.front());
-        _pythonComputeQueue.pop_front();
-        _pythonComputeQueuedIds.erase(next.id);
-        startPythonCompute(std::move(next.id), std::move(next.body), std::move(next.contentType),
-                           next.timeoutSec);
+        bool& draining;
+        explicit ResetDraining(bool& value)
+            : draining(value)
+        {
+        }
+        ~ResetDraining() { draining = false; }
+    } resetDraining(_pythonComputeDraining);
+
+    // Preserve FIFO order within each class. Skip blocked shared/reset entries to let
+    // isolated requests behind them start. Stop at a blocked isolated request because all
+    // global slots are full.
+    std::size_t index = 0;
+    while (index < _pythonComputeQueue.size() && !_stop)
+    {
+        const bool shared = _pythonComputeQueue[index].shared || _pythonComputeQueue[index].reset;
+        if (!canStartPythonCompute(shared))
+        {
+            if (!shared)
+                break;
+            ++index;
+            continue;
+        }
+        PythonComputeQueued next = std::move(_pythonComputeQueue[index]);
+        _pythonComputeQueue.erase(_pythonComputeQueue.begin() + index);
+        if (!next.reset)
+            _pythonComputeQueuedIds.erase(next.id);
+        if (next.reset)
+            startPythonComputeReset();
+        else
+            startPythonCompute(std::move(next.id), std::move(next.body),
+                               std::move(next.contentType), next.timeoutSec, next.shared);
     }
 }
 
-void DocumentBroker::shutdownPythonCompute()
+void DocumentBroker::shutdownPythonCompute(bool endSession)
 {
     ASSERT_CORRECT_THREAD();
-    if (_pythonComputeQueue.empty() && _pythonComputeInFlight.empty())
-        return;
-    LOG_INF("Python compute: cancelling " << _pythonComputeInFlight.size() << " in flight, "
-                                          << _pythonComputeQueue.size() << " queued");
-    _pythonComputeQueue.clear();
-    _pythonComputeQueuedIds.clear();
-    // Move out first: asyncShutdown may run handlers that post finishPythonCompute.
-    auto inFlight = std::move(_pythonComputeInFlight);
-    _pythonComputeInFlight.clear();
-    for (auto& [id, weakSession] : inFlight)
-        if (auto session = weakSession.lock())
+    _pythonComputeReset.reset(); // a cancelled reset command is not reported
+    const std::size_t resetCount = _pythonComputeResetInFlight.expired() ? 0 : 1;
+    if (!_pythonComputeQueue.empty() || !_pythonComputeInFlight.empty() || resetCount > 0)
+    {
+        LOG_INF("Python compute: cancelling " << _pythonComputeInFlight.size() + resetCount
+                                              << " in flight, " << _pythonComputeQueue.size()
+                                              << " queued");
+        _pythonComputeQueue.clear();
+        _pythonComputeQueuedIds.clear();
+        // Move out first: asyncShutdown may run handlers that post finishPythonCompute.
+        auto inFlight = std::move(_pythonComputeInFlight);
+        _pythonComputeInFlight.clear();
+        const std::weak_ptr<http::Session> resetInFlight = std::move(_pythonComputeResetInFlight);
+        _pythonComputeResetInFlight.reset();
+        for (auto& [id, inFlightRequest] : inFlight)
+            if (auto session = inFlightRequest.session.lock())
+                session->asyncShutdown();
+        if (auto session = resetInFlight.lock())
             session->asyncShutdown();
+    }
+
+    if (!endSession || _pythonComputeSessionId.empty())
+        return;
+    // Reset the shared namespace once on final teardown via the web server poll, as the
+    // broker's poll is stopping. Log the outcome only.
+    std::string sessionId = std::move(_pythonComputeSessionId);
+    _pythonComputeSessionId.clear();
+    const std::shared_ptr<TerminatingPoll> webServerPoll = COOLWSD::getWebServerPoll();
+    if (!webServerPoll)
+        return;
+    const std::weak_ptr<TerminatingPoll> weakPoll = webServerPoll;
+    webServerPoll->addCallback(
+        [sessionId = std::move(sessionId), weakPoll]()
+        {
+            const std::shared_ptr<TerminatingPoll> poll = weakPoll.lock();
+            if (!poll)
+                return;
+            auto reset = makePythonComputeReset(
+                sessionId,
+                [](const std::shared_ptr<http::Session>&, int status, const std::string&)
+                { LOG_INF_S("Python compute: session reset on close: HTTP " << status); });
+            if (!reset)
+                return;
+            auto& [httpSession, request] = *reset;
+            // On failure the connect-fail handler has run.
+            if (!httpSession->asyncRequest(request, poll))
+            {
+                LOG_WRN_S("Python compute: asyncRequest failed for the session reset on close");
+                return;
+            }
+            httpSession->response()->setBodySizeLimit(pythonComputeMaxPayload());
+        });
+}
+
+void DocumentBroker::notifyPythonSessionActive()
+{
+    ASSERT_CORRECT_THREAD();
+    if (_pythonComputeSessionActive)
+        return;
+    _pythonComputeSessionActive = true;
+    for (const auto& it : _sessions)
+        it.second->sendTextFrame("pythonsessionactive:");
+}
+
+void DocumentBroker::resetPythonSession(const std::shared_ptr<ClientSession>& session)
+{
+    ASSERT_CORRECT_THREAD();
+    // Treat a queued shared request as an active session because it creates the id on start.
+    if (_pythonComputeSessionId.empty()
+        && std::none_of(_pythonComputeQueue.begin(), _pythonComputeQueue.end(),
+                        [](const PythonComputeQueued& queued) { return queued.shared; }))
+    {
+        LOG_DBG("Python compute: no shared session to reset");
+        session->sendTextFrameAndLogError("error: cmd=resetpythonsession kind=nosession");
+        return;
+    }
+    if (!hasPythonComputeResetEndpoint())
+    {
+        LOG_WRN("Python compute: no reset endpoint for the url; reset not supported");
+        session->sendTextFrameAndLogError("error: cmd=resetpythonsession kind=unsupported");
+        return;
+    }
+    if (_pythonComputeReset)
+    {
+        LOG_DBG("Python compute: a session reset is already waiting");
+        session->sendTextFrameAndLogError("error: cmd=resetpythonsession kind=busy");
+        return;
+    }
+    if (_stop)
+    {
+        // A frame already buffered in this poll iteration can arrive during teardown.
+        // This error reply may race with socket close.
+        LOG_DBG("Python compute: the document is closing; answering failed as it closes");
+        session->sendTextFrameAndLogError("error: cmd=resetpythonsession kind=failed");
+        return;
+    }
+    _pythonComputeReset = std::weak_ptr<ClientSession>(session);
+    // Queue the reset behind prior shared requests and ahead of later ones.
+    LOG_DBG("Python compute: queued session reset, queue=" << _pythonComputeQueue.size() + 1);
+    PythonComputeQueued queued;
+    queued.reset = true;
+    _pythonComputeQueue.push_back(std::move(queued));
+    drainPythonComputeQueue();
+}
+
+void DocumentBroker::startPythonComputeReset()
+try
+{
+    ASSERT_CORRECT_THREAD();
+    if (_stop)
+        return;
+    if (_pythonComputeSessionId.empty())
+    {
+        // Prior queued shared requests failed to start and never created a session.
+        finishPythonComputeReset(0, std::string(), "nosession");
+        return;
+    }
+    // Lock the broker only on the broker poll thread, as HTTP handlers can run off-thread
+    // (for example when DNS teardown drops a late socket).
+    const std::weak_ptr<DocumentBroker> weakBroker = shared_from_this();
+    const std::weak_ptr<SocketPoll> weakPoll = _poll;
+    auto reset = makePythonComputeReset(
+        _pythonComputeSessionId,
+        [weakBroker, weakPoll](const std::shared_ptr<http::Session>& session, int status,
+                               const std::string& body)
+        {
+            if (auto poll = weakPoll.lock())
+                poll->addCallback(
+                    [weakBroker, weakSession = std::weak_ptr<http::Session>(session), status,
+                     body]()
+                    {
+                        if (auto broker = weakBroker.lock())
+                        {
+                            // Always release the shared slot and drain the queue, even if
+                            // finishPythonComputeReset() throws.
+                            struct FreeResetSlot
+                            {
+                                DocumentBroker& owner;
+                                std::weak_ptr<http::Session> session;
+                                ~FreeResetSlot()
+                                {
+                                    if (!owner._pythonComputeResetInFlight.owner_before(session)
+                                        && !session.owner_before(owner._pythonComputeResetInFlight))
+                                        owner._pythonComputeResetInFlight.reset();
+                                    owner.drainPythonComputeQueue();
+                                }
+                            } freeResetSlot{ *broker, weakSession };
+
+                            // Log unknown exceptions here because the poll loop catches only
+                            // std::exception.
+                            try
+                            {
+                                broker->finishPythonComputeReset(status, body);
+                            }
+                            catch (const std::exception& ex)
+                            {
+                                LOG_ERR("Python compute: reporting the session reset threw: "
+                                        << ex.what());
+                            }
+                            catch (...)
+                            {
+                                LOG_ERR_S("Python compute: reporting the session reset threw an "
+                                          "unknown exception");
+                            }
+                        }
+                    });
+        });
+    if (!reset)
+    {
+        // URL changed to one without a reset endpoint while queued.
+        finishPythonComputeReset(0, std::string(), "unsupported");
+        return;
+    }
+    auto& [httpSession, request] = *reset;
+    _pythonComputeResetInFlight = httpSession;
+    if (!httpSession->asyncRequest(request, _poll))
+    {
+        // asyncRequest failed before posting to the poll, bypassing connect-fail.
+        // Release the slot and report failure here. The caller's drain loop continues.
+        LOG_WRN("Python compute: asyncRequest failed for the session reset");
+        _pythonComputeResetInFlight.reset();
+        finishPythonComputeReset(0, std::string());
+        return;
+    }
+    httpSession->response()->setBodySizeLimit(pythonComputeMaxPayload());
+}
+catch (const std::exception& ex)
+{
+    LOG_ERR("Python compute: session reset failed: " << ex.what());
+    _pythonComputeResetInFlight.reset();
+    finishPythonComputeReset(0, std::string());
+    // Drain again after a failed start to give queued requests the freed slot.
+    drainPythonComputeQueue();
+}
+
+void DocumentBroker::finishPythonComputeReset(int status, const std::string& body,
+                                              std::string_view failKind)
+{
+    ASSERT_CORRECT_THREAD();
+    if (!_pythonComputeReset)
+        return; // already finished, or the document is closing
+    const std::shared_ptr<ClientSession> asked = _pythonComputeReset->lock();
+    _pythonComputeReset.reset();
+
+    Poco::JSON::Object::Ptr obj;
+    const bool ok = status == 200 && JsonUtil::parseJSON(body, obj) && obj
+                    && obj->optValue<std::string>("status", "") == "ok";
+    LOG_INF("Python compute: session reset " << (ok ? "done" : "failed") << ", HTTP " << status);
+    if (!ok)
+    {
+        // Report failure without recalculating, as the namespace may not have been reset.
+        if (asked)
+            asked->sendTextFrameAndLogError("error: cmd=resetpythonsession kind="
+                                            + std::string(failKind));
+        return;
+    }
+
+    // Notify the kit to invalidate Ok shared results and recalculate only =PY() cells
+    // in the fresh namespace.
+    sendTextFrameToKit("pythoncomputesessionreset:");
 }
 #endif // ENABLE_PYTHON_COMPUTE && !MOBILEAPP
 

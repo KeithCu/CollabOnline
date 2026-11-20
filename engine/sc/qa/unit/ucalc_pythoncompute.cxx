@@ -13,19 +13,31 @@
 
 #include "helper/qahelper.hxx"
 
+#include <conditio.hxx>
 #include <docfunc.hxx>
+#include <docoptio.hxx>
 #include <document.hxx>
 #include <formulacell.hxx>
+#include <globalnames.hxx>
 #include <markdata.hxx>
+#include <rangenam.hxx>
+#include <scopetools.hxx>
+#include <simpleformulacalc.hxx>
 #include <undomanager.hxx>
+#include <validat.hxx>
 
 #include <bridge.h>
+#include <com/sun/star/beans/PropertyAttribute.hpp>
+#include <com/sun/star/beans/XPropertyContainer.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <formula/errorcodes.hxx>
 #include <tools/json_writer.hxx>
 #include <vcl/graph.hxx>
 #include <vcl/scheduler.hxx>
 #include <vcl/svapp.hxx>
 
+#include <map>
 #include <memory>
 #include <stdlib.h>
 #include <string>
@@ -851,6 +863,735 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageDeleteContentsUndo
     CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aB2));
 
     m_pDoc->DeleteTab(0);
+}
+
+namespace
+{
+struct CollectedRequest
+{
+    std::string id;
+    std::string code;
+    std::string data; // empty if the call has no data argument
+    bool shared = false;
+};
+
+int collectRequest(void* pUserData, const pythoncompute_request* pRequest)
+{
+    if (Application::GetSolarMutex().IsCurrentThread())
+        return 0;
+    CollectedRequest& rCollected
+        = static_cast<std::vector<CollectedRequest>*>(pUserData)->emplace_back();
+    rCollected.id.assign(pRequest->id, pRequest->idLen);
+    rCollected.code.assign(pRequest->code, pRequest->codeLen);
+    if (pRequest->data)
+        rCollected.data.assign(pRequest->data, pRequest->dataLen);
+    rCollected.shared = pRequest->shared != 0;
+    return 1;
+}
+
+struct PythonComputeScope
+{
+    PythonComputeScope() { setenv("COOL_PYTHON_COMPUTE", "1", 1); }
+    ~PythonComputeScope()
+    {
+        pythoncompute_reset_for_tests();
+        unsetenv("COOL_PYTHON_COMPUTE");
+        unsetenv("COOL_PYTHON_COMPUTE_SESSION");
+    }
+};
+
+void setKitSession(const char* pSession)
+{
+    if (pSession)
+        setenv("COOL_PYTHON_COMPUTE_SESSION", pSession, 1);
+    else
+        unsetenv("COOL_PYTHON_COMPUTE_SESSION");
+}
+
+// Set user-defined property PythonSharedSession = true on the document.
+void addPythonSharedSessionProperty(const ScDocShell& rDocShell)
+{
+    cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+        rDocShell.SfxObjectShell::GetModel(), cpo::uno::UNO_QUERY_THROW);
+    xSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
+        u"PythonSharedSession"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+        cpo::uno::Any(true));
+}
+
+// Take queued requests into rRequests without holding SolarMutex and return the count.
+int takePythonRequests(std::vector<CollectedRequest>& rRequests)
+{
+    SolarMutexReleaser aReleaser; // take_requests must run without Solar
+    return pythoncompute_take_requests(collectRequest, &rRequests);
+}
+
+// Complete rRequest with numeric fResult.
+void answerPython(const CollectedRequest& rRequest, double fResult)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", rRequest.id);
+    aWriter.put("status", "ok");
+    aWriter.put("result", fResult);
+    complete(aWriter.finishAndGetAsOString());
+}
+
+// Take queued requests and return 's' for shared or '-' for isolated per request.
+std::string takeSharedFlags()
+{
+    std::vector<CollectedRequest> aRequests;
+    takePythonRequests(aRequests);
+    std::string aShared;
+    for (const CollectedRequest& rRequest : aRequests)
+        aShared += rRequest.shared ? 's' : '-';
+    return aShared;
+}
+
+// Test whether the formula cell at rPos holds FormulaError::Busy without recalculating.
+bool isBusyCell(const ScDocument& rDoc, const ScAddress& rPos)
+{
+    const ScFormulaCell* pCell = rDoc.GetFormulaCell(rPos);
+    CPPUNIT_ASSERT(pCell);
+    return pCell->GetRawError() == FormulaError::Busy;
+}
+}
+
+// Shared session: configuration and reruns
+
+// In document session mode, =PY() calls should request the shared session only when
+// PythonSharedSession is true.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeDocumentAsksSharedSession)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    m_pDoc->SetString(ScAddress(0, 0, 0), u"=PY(\"result=1\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(std::string("-"), takeSharedFlags());
+
+    addPythonSharedSessionProperty(*m_xDocShell);
+    m_pDoc->SetString(ScAddress(0, 1, 0), u"=PY(\"result=2\")"_ustr);
+    m_pDoc->CalcAll();
+    // Enabling the property should re-send A1 as shared alongside A2.
+    CPPUNIT_ASSERT_EQUAL(std::string("ss"), takeSharedFlags());
+
+    m_pDoc->DeleteTab(0);
+}
+
+// In a shared session, identical formulas in different cells should run once each,
+// duplicate calls in one cell should share one run, and a full recalculation should rerun all.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedTwinCellsRunOnce)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aA2(0, 1, 0);
+    const ScAddress aA3(0, 2, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")"_ustr);
+    m_pDoc->SetString(aA2, u"=PY(\"result=5\")"_ustr);
+    // While pending, A3 shows #BUSY!. Check its settled value after completion.
+    m_pDoc->SetString(aA3, u"=PY(\"result=5\")+PY(\"result=5\")"_ustr);
+    // Run initial evaluation first, then a full recalculation.
+    for (int nRecalc = 0; nRecalc < 2; ++nRecalc)
+    {
+        // Expect one request per cell.
+        m_pDoc->CalcAll();
+        aRequests.clear();
+        CPPUNIT_ASSERT_EQUAL(3, takePythonRequests(aRequests));
+        CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aA2));
+        for (const CollectedRequest& rRequest : aRequests)
+            answerPython(rRequest, 5.0);
+        // Repeated tree recalculations should not resend once each cell settles on its result.
+        int nEmits = 0;
+        for (int i = 0; i < 3; ++i)
+        {
+            m_pDoc->CalcFormulaTree();
+            nEmits += takePythonRequests(aRequests);
+        }
+        CPPUNIT_ASSERT_EQUAL(0, nEmits);
+        CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+        CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA2));
+        CPPUNIT_ASSERT_EQUAL(u"10"_ustr, m_pDoc->GetString(aA3));
+    }
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Recalculating a settled shared cell should keep its previous value until the rerun
+// request is drained, then show #BUSY! until the new result arrives.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedRerunNotifiesAfterDrain)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Run A1 once and settle its value.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT(!isBusyCell(*m_pDoc, aA1));
+
+    // Recalculating queues a rerun while keeping 5 until drained.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT(!isBusyCell(*m_pDoc, aA1));
+    // Draining sends the rerun and switches A1 to #BUSY!.
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT(isBusyCell(*m_pDoc, aA1));
+    // Completing the rerun replaces the old value.
+    answerPython(aRequests.back(), 6.0);
+    CPPUNIT_ASSERT_EQUAL(u"6"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT(!isBusyCell(*m_pDoc, aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Redefining a named range passed as data in a shared session should send one request
+// with the new value.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedNameRedefineReruns)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Settle B1 with IN pointing to A1.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    m_pDoc->SetValue(ScAddress(0, 0, 0), 1.0);
+    m_pDoc->SetValue(ScAddress(0, 1, 0), 2.0);
+    m_pDoc->GetRangeName().insert(
+        std::make_unique<ScRangeData>(*m_pDoc, u"IN"_ustr, u"$Py.$A$1"_ustr));
+    const ScAddress aB1(1, 0, 0);
+    m_pDoc->SetString(aB1, u"=PY(\"result=data\";IN)"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 1.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"1"_ustr, m_pDoc->GetString(aB1));
+
+    // Point IN to A2 and verify B1 sends one request with A2's value.
+    std::map<OUString, ScRangeName> aNewNames;
+    aNewNames[STR_GLOBAL_RANGE_NAME].insert(
+        std::make_unique<ScRangeData>(*m_pDoc, u"IN"_ustr, u"$Py.$A$2"_ustr));
+    m_xDocShell->GetDocFunc().ModifyAllRangeNames(aNewNames);
+    m_pDoc->CalcAll();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    const CollectedRequest& rRequest = aRequests.back();
+    CPPUNIT_ASSERT(rRequest.data.find('2') != std::string::npos);
+    answerPython(rRequest, 2.0);
+    CPPUNIT_ASSERT_EQUAL(u"2"_ustr, m_pDoc->GetString(aB1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Inserting a row above a shared =PY() cell should rerun it once at its new address
+// and settle without another request.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedInsertRowRunsOnce)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Settle A1 first.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+
+    // Insert a row to shift the cell to A2 and verify it runs once there.
+    CPPUNIT_ASSERT(m_pDoc->InsertRow(ScRange(0, 0, 0, m_pDoc->MaxCol(), 0, 0)));
+    const ScAddress aA2(0, 1, 0);
+    m_pDoc->CalcAll();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    // Settling the new result should send nothing further.
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA2));
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Overwriting a shared =PY() cell with a value should send nothing, and undoing should
+// restore the formula and rerun it once.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedUndoEditReruns)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Settle A1 first.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+
+    // Overwrite A1 with a plain value.
+    CPPUNIT_ASSERT(m_xDocShell->GetDocFunc().SetValueCell(aA1, 7.0, true));
+    CPPUNIT_ASSERT_EQUAL(7.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+
+    // Undo to restore the formula and rerun it once.
+    m_xDocShell->GetUndoManager()->Undo();
+    CPPUNIT_ASSERT_EQUAL(CELLTYPE_FORMULA, m_pDoc->GetCellType(aA1));
+    m_pDoc->CalcAll();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aA1));
+    answerPython(aRequests.back(), 5.0);
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// A cell with two distinct shared =PY() calls should settle once both finish, and a full
+// recalculation should rerun both calls.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedMultiCallCellSettles)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Initial evaluation sends the first call while the second waits.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")+PY(\"result=2\")"_ustr);
+    m_pDoc->CalcAll();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+
+    for (int nRecalc = 0; nRecalc < 2; ++nRecalc)
+    {
+        // Answer queued requests and recalculate after each, capped at 8 to catch loops.
+        for (std::size_t i = 0; i < aRequests.size() && i < 8; ++i)
+        {
+            const CollectedRequest& rRequest = aRequests[i];
+            answerPython(rRequest, rRequest.code.find("result=1") != std::string::npos ? 1.0 : 2.0);
+            m_pDoc->CalcFormulaTree();
+            takePythonRequests(aRequests);
+        }
+        // Request count depends on evaluation order. Verify the loop terminates.
+        CPPUNIT_ASSERT_LESS(std::size_t(8), aRequests.size());
+        // Further recalculations should send nothing once settled.
+        for (int i = 0; i < 3; ++i)
+        {
+            m_pDoc->CalcFormulaTree();
+            CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+        }
+        CPPUNIT_ASSERT_EQUAL(3.0, m_pDoc->GetValue(aA1));
+        CPPUNIT_ASSERT(!isBusyCell(*m_pDoc, aA1));
+
+        if (nRecalc + 1 < 2)
+        {
+            // A full recalculation on the settled cell should send both calls.
+            aRequests.clear();
+            m_pDoc->CalcAll();
+            CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests));
+        }
+    }
+
+    m_pDoc->DeleteTab(0);
+}
+
+// A shared =PY() cell in an iterative cycle should run once and converge without
+// re-triggering requests during iteration.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedIterationRunsOnce)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    ScDocOptions aDocOpts = m_pDoc->GetDocOptions();
+    aDocOpts.SetIter(true);
+    m_pDoc->SetDocOptions(aDocOpts);
+    std::vector<CollectedRequest> aRequests;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")+B1"_ustr);
+    // Return a number while A1 is pending to let the cycle converge after A1 finishes.
+    m_pDoc->SetString(ScAddress(1, 0, 0), u"=IF(ISNUMBER(A1);A1;0)*0"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    // Completing A1 should converge with no extra requests.
+    answerPython(aRequests.back(), 5.0);
+    int nEmits = 0;
+    for (int i = 0; i < 3; ++i)
+    {
+        m_pDoc->CalcFormulaTree();
+        nEmits += takePythonRequests(aRequests);
+    }
+    CPPUNIT_ASSERT_EQUAL(0, nEmits);
+    CPPUNIT_ASSERT_EQUAL(5.0, m_pDoc->GetValue(aA1));
+
+    m_pDoc->DeleteTab(0);
+    aDocOpts.SetIter(false);
+    m_pDoc->SetDocOptions(aDocOpts);
+}
+
+// Shared session: reset
+
+// Resetting the shared session should rerun a finished cell even if it was never
+// recalculated after its first result arrived.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSessionResetRerunsUnclaimedResult)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    // Complete A1 without recalculating to simulate an unpainted or manual-calc cell.
+    answerPython(aRequests.back(), 5.0);
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT(isBusyCell(*m_pDoc, aA1));
+
+    // Resetting the session should rerun A1 on the next calculation.
+    pythoncompute_session_reset();
+    aRequests.clear();
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aA1));
+    answerPython(aRequests.back(), 5.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT(!isBusyCell(*m_pDoc, aA1));
+
+    // A subsequent reset should rerun the settled cell again.
+    pythoncompute_session_reset();
+    aRequests.clear();
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Session reset should dirty and recalculate only =PY() and =PYTHON() cells (including
+// calls via defined names), leaving other formulas untouched.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSessionResetDirtiesOnlyPythonCells)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Set up direct =PY(), =PYTHON(), a plain formula, and =PY() via a defined name.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aA2(0, 1, 0);
+    const ScAddress aA3(0, 2, 0);
+    const ScAddress aA4(0, 3, 0);
+    m_pDoc->GetRangeName().insert(
+        std::make_unique<ScRangeData>(*m_pDoc, u"PYCALL"_ustr, u"PY(\"result=3\")"_ustr));
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    m_pDoc->SetString(aA2, u"=PYTHON(\"result=2\")"_ustr);
+    m_pDoc->SetString(aA3, u"=1+1"_ustr);
+    m_pDoc->SetString(aA4, u"=PYCALL"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(3, takePythonRequests(aRequests));
+    answerPython(aRequests[0], 1.0);
+    answerPython(aRequests[1], 2.0);
+    answerPython(aRequests[2], 3.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"1"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT_EQUAL(u"2"_ustr, m_pDoc->GetString(aA2));
+    CPPUNIT_ASSERT_EQUAL(u"3"_ustr, m_pDoc->GetString(aA4));
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aA1)->GetDirty());
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aA2)->GetDirty());
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aA4)->GetDirty());
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aA3)->GetDirty());
+
+    // Reset should dirty A1, A2, and A4 but not A3.
+    pythoncompute_session_reset();
+    m_pDoc->SetAddInCellsDirty(u"org.collaboraoffice.sheet.addin.PythonComputeFunctions");
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetDirty());
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA2)->GetDirty());
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA4)->GetDirty());
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aA3)->GetDirty());
+
+    aRequests.clear();
+    // Recalculate only dirty cells and their dependents.
+    m_pDoc->CalcFormulaTree(false, false, false);
+    CPPUNIT_ASSERT_EQUAL(3, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aA2));
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aA4));
+    CPPUNIT_ASSERT_EQUAL(u"2"_ustr, m_pDoc->GetString(aA3));
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aA3)->GetDirty());
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Non-claiming evaluations
+
+// Function Wizard evaluations should run once on their own key and reuse the result
+// without triggering reruns on repeated evaluations.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedFunctionWizardRunsNothing)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Settle A1 first.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+
+    // First wizard evaluation queues its own request.
+    {
+        ScSimpleFormulaCalculator aCalc(*m_pDoc, aA1, u"=PY(\"result=5\")"_ustr, false);
+        CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, aCalc.GetErrCode());
+    }
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    // Two repeated evaluations should reuse the result with no new requests.
+    for (int i = 0; i < 2; ++i)
+    {
+        ScSimpleFormulaCalculator aCalc(*m_pDoc, aA1, u"=PY(\"result=5\")"_ustr, false);
+        CPPUNIT_ASSERT_EQUAL(5.0, aCalc.GetValue());
+        CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    }
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Conditional format and validation formulas using =PY() should share one cached run
+// and not trigger reruns on repeated checks.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedConditionFormulasClaimNothing)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Settle A1 first.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=5\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 5.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+
+    {
+        ScConditionEntry aEntry(ScConditionMode::Direct, u"PY(\"result=5\")=5"_ustr, u""_ustr,
+                                *m_pDoc, aA1, u""_ustr, u""_ustr,
+                                formula::FormulaGrammar::GRAM_DEFAULT,
+                                formula::FormulaGrammar::GRAM_DEFAULT);
+        const ScValidationData aValid(SC_VALID_CUSTOM, ScConditionMode::Direct,
+                                      u"PY(\"result=5\")=5"_ustr, u""_ustr, *m_pDoc, aA1);
+        const ScRefCellValue aCell(*m_pDoc, aA1);
+        // First conditional format check queues one request.
+        aEntry.IsCellValid(aCell, aA1);
+        aRequests.clear();
+        CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+        answerPython(aRequests.back(), 5.0);
+        // Repeated condition and validation checks should send nothing.
+        for (int i = 0; i < 2; ++i)
+        {
+            CPPUNIT_ASSERT(aEntry.IsCellValid(aCell, aA1));
+            CPPUNIT_ASSERT(aValid.IsDataValid(aCell, aA1));
+            CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+        }
+    }
+    // A1 should keep its own value.
+    CPPUNIT_ASSERT_EQUAL(u"5"_ustr, m_pDoc->GetString(aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// MULTIPLE.OPERATIONS over a shared =PY() cell should settle without repeated reruns.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedTableOpSettles)
+{
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // B1 passes A1 as data, and B2 evaluates B1 with A2 substituted.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aB1(1, 0, 0);
+    const ScAddress aB2(1, 1, 0);
+    m_pDoc->SetValue(ScAddress(0, 0, 0), 1.0);
+    m_pDoc->SetString(aB1, u"=PY(\"result=data\";A1)"_ustr);
+    m_pDoc->SetValue(ScAddress(0, 1, 0), 2.0);
+    m_pDoc->SetString(aB2, u"=MULTIPLE.OPERATIONS($B$1;$A$1;A2)"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests)); // data 1 for B1, data 2 inside B2
+
+    // Answer each request with its digit and recalculate, capped at 8 to catch loops.
+    for (std::size_t i = 0; i < aRequests.size() && i < 8; ++i)
+    {
+        const CollectedRequest& rRequest = aRequests[i];
+        const std::string::size_type nDigit = rRequest.data.find_first_of("0123456789");
+        CPPUNIT_ASSERT(nDigit != std::string::npos);
+        answerPython(rRequest, rRequest.data[nDigit] - '0');
+        m_pDoc->CalcFormulaTree();
+        takePythonRequests(aRequests);
+    }
+    // Request count depends on evaluation order. Verify the loop terminates.
+    CPPUNIT_ASSERT_LESS(std::size_t(8), aRequests.size());
+    // Further recalculations should send nothing once settled.
+    for (int i = 0; i < 3; ++i)
+    {
+        m_pDoc->CalcFormulaTree();
+        CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    }
+    CPPUNIT_ASSERT_EQUAL(u"1"_ustr, m_pDoc->GetString(aB1));
+    CPPUNIT_ASSERT_EQUAL(u"2"_ustr, m_pDoc->GetString(aB2));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Pending and busy inputs
+
+// A =PY() cell whose input cell or range is #BUSY! should stay #BUSY! without sending a
+// request until the input finishes.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputePendingInputWaits)
+{
+    PythonComputeScope aScope;
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // Only A1 should queue a request while B1 and C1 wait as #BUSY!.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aB1(1, 0, 0);
+    const ScAddress aC1(2, 0, 0);
+    m_pDoc->SetString(ScAddress(0, 0, 0), u"=PY(\"result=3\")"_ustr);
+    m_pDoc->SetString(aB1, u"=PY(\"result=data\";A1)"_ustr);
+    m_pDoc->SetString(aC1, u"=PY(\"result=data\";A1:A2)"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT(aRequests.back().code.find("result=3") != std::string::npos);
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aB1));
+    CPPUNIT_ASSERT(isBusyCell(*m_pDoc, aB1));
+    CPPUNIT_ASSERT(isBusyCell(*m_pDoc, aC1));
+
+    // Completing A1 should let B1 and C1 send requests with 3, never #BUSY!.
+    answerPython(aRequests.back(), 3.0);
+    m_pDoc->CalcFormulaTree();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests));
+    for (const CollectedRequest& rRequest : aRequests)
+    {
+        CPPUNIT_ASSERT_EQUAL(std::string::npos, rRequest.data.find("#BUSY!"));
+        CPPUNIT_ASSERT(rRequest.data.find('3') != std::string::npos);
+    }
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Error cases: circular references
+
+// A =PY() cell referencing itself directly or in a range should fail with a circular or
+// parameter error and send no request in either session mode.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSelfReferenceIsCircular)
+{
+    PythonComputeScope aScope;
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aD1(3, 0, 0);
+    // Test isolated mode first, then document mode.
+    for (const char* pSession : { "isolated", "document" })
+    {
+        setKitSession(pSession);
+        m_pDoc->SetString(aA1, u"=PY(\"result=1\";A1)"_ustr);
+        // Range self-reference fails on the error cell during add-in range conversion.
+        m_pDoc->SetString(aD1, u"=PY(\"result=1\";D1:E2)"_ustr);
+        m_pDoc->CalcAll();
+        CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+        CPPUNIT_ASSERT_EQUAL(FormulaError::CircularReference, m_pDoc->GetErrCode(aA1));
+        CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalParameter, m_pDoc->GetErrCode(aD1));
+        // Recalculating again should still send nothing.
+        m_pDoc->CalcAll();
+        CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    }
+    m_pDoc->DeleteTab(0);
+}
+
+// With iterative calculation enabled, self-referencing =PY() cells should finish
+// without queueing requests indefinitely.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSelfReferenceIterationSettles)
+{
+    PythonComputeScope aScope;
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    ScDocOptions aDocOpts = m_pDoc->GetDocOptions();
+    aDocOpts.SetIter(true);
+    m_pDoc->SetDocOptions(aDocOpts);
+    std::vector<CollectedRequest> aRequests;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    m_pDoc->SetString(ScAddress(0, 0, 0), u"=PY(\"result=1\";A1)"_ustr);
+    m_pDoc->SetString(ScAddress(3, 0, 0), u"=PY(\"result=1\";D1:E2)"_ustr);
+    m_pDoc->CalcAll();
+    // Initial request count depends on iteration order. Expect at least one.
+    CPPUNIT_ASSERT(takePythonRequests(aRequests) >= 1);
+    // Answer queued requests and recalculate until a round sends nothing.
+    for (int nRound = 0; nRound < 8 && !aRequests.empty(); ++nRound)
+    {
+        for (const CollectedRequest& rRequest : aRequests)
+            answerPython(rRequest, 1.0);
+        aRequests.clear();
+        m_pDoc->CalcFormulaTree();
+        takePythonRequests(aRequests);
+    }
+    CPPUNIT_ASSERT(aRequests.empty());
+    m_pDoc->DeleteTab(0);
+    aDocOpts.SetIter(false);
+    m_pDoc->SetDocOptions(aDocOpts);
 }
 
 // Error cases: image errors

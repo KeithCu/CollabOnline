@@ -168,6 +168,7 @@ class InitializerBase {
 		window.allowUpdateNotification = false;
 		window.useIntegrationTheme = false;
 		window.enableMacrosExecution = false;
+		window.enablePythonSession = false;
 		window.hideLegacyScriptWarning = false;
 		window.enableAccessibility = false;
 		window.protocolDebug = false;

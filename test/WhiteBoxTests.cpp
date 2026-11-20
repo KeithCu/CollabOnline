@@ -1172,6 +1172,38 @@ void WhiteBoxTests::testAnonymization()
     LOK_ASSERT_EQUAL_STR("?barcode=kept&code_type=0",
                          Anonymizer::hideAuthorization("?barcode=kept&code_type=0"));
 
+    // session_id query values should be redacted like tokens.
+    LOK_ASSERT_EQUAL_STR("/v1/execute?session_id=<hidden>",
+                         Anonymizer::hideAuthorization("/v1/execute?session_id=cool-abc"));
+    LOK_ASSERT_EQUAL_STR("/v1/session/reset?session_id=<hidden>",
+                         Anonymizer::hideAuthorization("/v1/session/reset?session_id=cool-abc"));
+    LOK_ASSERT_EQUAL_STR("/v1/execute?session_id=<hidden>&timeout=5",
+                         Anonymizer::hideAuthorization("/v1/execute?session_id=a&timeout=5"));
+    LOK_ASSERT_EQUAL_STR("/v1/execute?timeout=5&session_id=<hidden>",
+                         Anonymizer::hideAuthorization("/v1/execute?timeout=5&session_id=a"));
+    LOK_ASSERT_EQUAL_STR("/v1/execute?session_id=<hidden>&session_id=<hidden>",
+                         Anonymizer::hideAuthorization("/v1/execute?session_id=a&session_id=b"));
+    LOK_ASSERT_EQUAL_STR("GET /v1/execute?session_id=<hidden> HTTP/1.1",
+                         Anonymizer::hideAuthorization("GET /v1/execute?session_id=a HTTP/1.1"));
+    LOK_ASSERT_EQUAL_STR("/cool/a%3Fsession_id%3D<hidden>%26x%3D1/ws",
+                         Anonymizer::hideAuthorization("/cool/a%3Fsession_id%3Dsecret%26x%3D1/ws"));
+    // Stop redaction at any whitespace to preserve request line endings.
+    LOK_ASSERT_EQUAL_STR("GET /v1/execute?session_id=<hidden>\r",
+                         Anonymizer::hideAuthorization("GET /v1/execute?session_id=a\r"));
+    LOK_ASSERT_EQUAL_STR("?session_id=<hidden>\tnext",
+                         Anonymizer::hideAuthorization("?session_id=a\tnext"));
+    LOK_ASSERT_EQUAL_STR("?access_token=<hidden>\n",
+                         Anonymizer::hideAuthorization("?access_token=secret\n"));
+    LOK_ASSERT_EQUAL_STR("/cool/a%3Fsession_id%3D<hidden>\r",
+                         Anonymizer::hideAuthorization("/cool/a%3Fsession_id%3Dsecret\r"));
+    // Leave partial names, path segments, and empty values unchanged.
+    LOK_ASSERT_EQUAL_STR("/v1/execute?not_session_id=a",
+                         Anonymizer::hideAuthorization("/v1/execute?not_session_id=a"));
+    LOK_ASSERT_EQUAL_STR("/v1/session_id=path",
+                         Anonymizer::hideAuthorization("/v1/session_id=path"));
+    LOK_ASSERT_EQUAL_STR("/v1/execute?session_id=",
+                         Anonymizer::hideAuthorization("/v1/execute?session_id="));
+
     const std::string plainUrlHidden =
         Util::replace(plainUrl, "Hn0zttjbwkvGWb5BHbDa5ArgTykJAyBl", "<hidden>");
     const std::string fileUrlHidden =

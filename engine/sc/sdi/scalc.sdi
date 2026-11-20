@@ -4290,6 +4290,22 @@ SfxVoidItem ResetPrintZoom FID_RESET_PRINTZOOM
 ]
 
 
+SfxVoidItem ResetPythonSession FID_RESET_PYTHON_SESSION
+()
+[
+    AutoUpdate = FALSE,
+    FastCall = FALSE,
+    ReadOnlyDoc = TRUE,
+    Toggle = FALSE,
+    Container = FALSE;
+
+    AccelConfig = FALSE,
+    MenuConfig = FALSE,
+    ToolBoxConfig = FALSE,
+    GroupId = SfxGroupId::Options;
+]
+
+
 SfxInt32Item Row SID_RANGE_ROW
 
 [

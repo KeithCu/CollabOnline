@@ -343,6 +343,7 @@ enum class ReplyMember
     Status,
     Error,
     Transient,
+    SessionReset,
     Images,
     Result,
 };
@@ -357,6 +358,8 @@ ReplyMember replyMemberOf(std::string_view sKey)
         return ReplyMember::Error;
     if (sKey == "transient")
         return ReplyMember::Transient;
+    if (sKey == "session_reset")
+        return ReplyMember::SessionReset;
     if (sKey == "images")
         return ReplyMember::Images;
     if (sKey == "result")
@@ -476,6 +479,7 @@ public:
     const OUString& getStatus() const { return maStatus; }
     const OUString& getError() const { return maError; }
     bool isTransient() const { return mbTransient; }
+    bool isSessionReset() const { return mbSessionReset; }
     bool hasImage() const { return mbHasImage; }
     // Get the first images entry's data_b64 text, if it was a string.
     const std::optional<std::string>& getImageData() const { return moImageData; }
@@ -513,6 +517,10 @@ private:
                 break;
             case ReplyMember::Transient:
                 if (!(aValue >>= mbTransient))
+                    markBad();
+                break;
+            case ReplyMember::SessionReset:
+                if (!(aValue >>= mbSessionReset))
                     markBad();
                 break;
             case ReplyMember::Images:
@@ -558,6 +566,7 @@ private:
     int mnDepth = 0;
     ReplyMember meMember = ReplyMember::Other;
     bool mbTransient = false;
+    bool mbSessionReset = false;
     bool mbHasImage = false;
     bool mbInFirstImage = false; // the images entry being read is the first one
     bool mbImageDataNext = false; // the next value is the first entry's data_b64
@@ -803,88 +812,109 @@ std::string co::pythoncompute::buildDataJson(const cpo::uno::Sequence<cpo::uno::
     return aDoc;
 }
 
-co::pythoncompute::ResultKind
-co::pythoncompute::jsonResultToAny(std::string_view jsonUtf8, cpo::uno::Any& rOut, OUString& rError,
-                                   OUString* pId,
+co::pythoncompute::ReplyResult
+co::pythoncompute::jsonResultToAny(std::string_view jsonUtf8,
                                    const std::function<bool(const OUString&)>& rIsPending)
 {
-    rError.clear();
-    OUString sId;
-    if (!pId)
-        pId = &sId;
-    ReplyHandler aReply(*pId);
-    bool bParsed = true;
+    ReplyResult aRes;
     try
     {
-        orcus::json_parser<ReplyHandler> aParser(jsonUtf8, aReply);
-        aParser.parse();
-    }
-    catch (const orcus::parse_error&)
-    {
-        bParsed = false;
-    }
-    if (!bParsed || aReply.isBad())
-    {
-        rError = u"Python compute result JSON parse failed"_ustr;
-        rOut = makeFormulaErrorAny(FormulaError::NoValue);
-        return ResultKind::ServiceError;
-    }
-
-    // Skip conversion and image decoding when no pending request matches *pId.
-    if (rIsPending && !rIsPending(*pId))
-    {
-        rError = u"Python compute reply is for no pending request"_ustr;
-        rOut = makeFormulaErrorAny(FormulaError::NotAvailable);
-        return ResultKind::TransientError;
-    }
-
-    if (aReply.getStatus() == u"error")
-    {
-        if (!aReply.getError().isEmpty())
-            rError = aReply.getError();
-        else
-            rError = u"Python compute error"_ustr;
-        rOut = makeFormulaErrorAny(FormulaError::NoValue);
-        // Retry errors the reply marks transient.
-        // Errors from user code are not marked transient and stay final.
-        return aReply.isTransient() ? ResultKind::TransientError : ResultKind::ServiceError;
-    }
-
-    // Decode the first image as the cell result, ignoring any result value.
-    if (aReply.hasImage())
-    {
-        const std::variant<Graphic, ResultKind> aImport
-            = aReply.getImageData() ? importImage(*aReply.getImageData())
-                                    : ResultKind::ImageRefused;
-        if (const auto* pKind = std::get_if<ResultKind>(&aImport))
+        ReplyHandler aReply(aRes.sId);
+        bool bParsed = true;
+        try
         {
-            rError = *pKind == ResultKind::TransientError
-                         ? u"Python compute response image is too large to decode"_ustr
-                         : u"Python compute response image cannot be shown"_ustr;
-            rOut = makeFormulaErrorAny(FormulaError::NoValue);
-            return *pKind;
+            orcus::json_parser<ReplyHandler> aParser(jsonUtf8, aReply);
+            aParser.parse();
         }
-        rOut <<= std::get<Graphic>(aImport).GetXGraphic();
-        return ResultKind::Ok;
-    }
+        catch (const orcus::parse_error&)
+        {
+            bParsed = false;
+        }
+        if (!bParsed || aReply.isBad())
+        {
+            aRes.sError = u"Python compute result JSON parse failed"_ustr;
+            aRes.aValue = makeFormulaErrorAny(FormulaError::NoValue);
+            aRes.eKind = ResultKind::ServiceError;
+            return aRes;
+        }
 
-    if (!aReply.getResult())
+        // Skip conversion and image decoding when no pending request matches aRes.sId.
+        if (rIsPending && !rIsPending(aRes.sId))
+        {
+            aRes.sError = u"Python compute reply is for no pending request"_ustr;
+            aRes.aValue = makeFormulaErrorAny(FormulaError::NotAvailable);
+            aRes.eKind = ResultKind::TransientError;
+            return aRes;
+        }
+
+        // Propagate service-side session reset without failing the cell. The caller reruns
+        // the document's =PY() cells in the new namespace.
+        aRes.bSessionReset = aReply.isSessionReset();
+
+        if (aReply.getStatus() == u"error")
+        {
+            if (!aReply.getError().isEmpty())
+                aRes.sError = aReply.getError();
+            else
+                aRes.sError = u"Python compute error"_ustr;
+            aRes.aValue = makeFormulaErrorAny(FormulaError::NoValue);
+            // Retry errors the reply marks transient.
+            // Errors from user code are not marked transient and stay final.
+            aRes.eKind = aReply.isTransient() ? ResultKind::TransientError
+                                              : ResultKind::ServiceError;
+            return aRes;
+        }
+
+        // Decode the first image as the cell result, ignoring any result value.
+        if (aReply.hasImage())
+        {
+            const std::variant<Graphic, ResultKind> aImport
+                = aReply.getImageData() ? importImage(*aReply.getImageData())
+                                        : ResultKind::ImageRefused;
+            if (const auto* pKind = std::get_if<ResultKind>(&aImport))
+            {
+                aRes.sError = *pKind == ResultKind::TransientError
+                                  ? u"Python compute response image is too large to decode"_ustr
+                                  : u"Python compute response image cannot be shown"_ustr;
+                aRes.aValue = makeFormulaErrorAny(FormulaError::NoValue);
+                aRes.eKind = *pKind;
+                return aRes;
+            }
+            aRes.aValue <<= std::get<Graphic>(aImport).GetXGraphic();
+            aRes.eKind = ResultKind::Ok;
+            return aRes;
+        }
+
+        if (!aReply.getResult())
+        {
+            aRes.sError = u"Python compute response missing result"_ustr;
+            aRes.aValue = makeFormulaErrorAny(FormulaError::NoValue);
+            aRes.eKind = ResultKind::ServiceError;
+            return aRes;
+        }
+
+        const std::optional<cpo::uno::Any> oResult = toCellValue(*aReply.getResult());
+        if (!oResult)
+        {
+            aRes.sError = u"Python compute result JSON parse failed"_ustr;
+            aRes.aValue = makeFormulaErrorAny(FormulaError::NoValue);
+            aRes.eKind = ResultKind::ServiceError;
+            return aRes;
+        }
+
+        aRes.aValue = *oResult;
+        aRes.eKind = ResultKind::Ok;
+        return aRes;
+    }
+    catch (...)
     {
-        rError = u"Python compute response missing result"_ustr;
-        rOut = makeFormulaErrorAny(FormulaError::NoValue);
-        return ResultKind::ServiceError;
+        // Keep any id already parsed to let the caller finish that pending request.
+        aRes.sError = u"Python compute reply handling failed"_ustr;
+        aRes.aValue = makeFormulaErrorAny(FormulaError::NotAvailable);
+        aRes.eKind = ResultKind::TransientError;
+        aRes.bSessionReset = false;
+        return aRes;
     }
-
-    const std::optional<cpo::uno::Any> oResult = toCellValue(*aReply.getResult());
-    if (!oResult)
-    {
-        rError = u"Python compute result JSON parse failed"_ustr;
-        rOut = makeFormulaErrorAny(FormulaError::NoValue);
-        return ResultKind::ServiceError;
-    }
-
-    rOut = *oResult;
-    return ResultKind::Ok;
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

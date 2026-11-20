@@ -38,10 +38,48 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 
 using namespace std::literals;
+
+namespace
+{
+// Minimal protocol handler for sockets that only need dumpState().
+class NullProtocolHandler final : public ProtocolHandlerInterface
+{
+public:
+    void onConnect(const std::shared_ptr<StreamSocket>&) override {}
+    void handleIncomingMessage(SocketDisposition&) override {}
+    int getPollEvents(std::chrono::steady_clock::time_point, int64_t&) override { return 0; }
+    void performWrites(std::size_t) override {}
+    void onDisconnect() override {}
+    ssize_t sendTextMessage(std::string_view, bool) const override { return 0; }
+    ssize_t sendBinaryMessage(std::string_view, bool) const override { return 0; }
+    void shutdown(bool, std::string_view) override {}
+    void getIOStats(uint64_t& sent, uint64_t& recv) override
+    {
+        sent = 0;
+        recv = 0;
+    }
+};
+
+// Join the text columns of HexUtil::dumpHex rows in dump to match strings across row breaks.
+std::string hexDumpText(const std::string& dump)
+{
+    std::string text;
+    std::istringstream lines(dump);
+    std::string line;
+    while (std::getline(lines, line))
+    {
+        const std::size_t separator = line.find(" | ");
+        if (separator != std::string::npos)
+            text.append(line, separator + 3, std::string::npos);
+    }
+    return text;
+}
+}
 
 /// When enabled, in addition to the loopback
 /// server, an external server will be used
@@ -55,6 +93,12 @@ class HttpRequestTests final : public CPPUNIT_NS::TestFixture
 
     CPPUNIT_TEST(testTransientStatusCodes);
     CPPUNIT_TEST(testParseRetryAfter);
+    CPPUNIT_TEST(testDumpStateRedactsSessionId);
+    CPPUNIT_TEST(testDumpStateRedactsCredentials);
+    CPPUNIT_TEST(testDumpStateRedactsSetCookie);
+    CPPUNIT_TEST(testSocketDumpStateRedactsSessionId);
+    CPPUNIT_TEST(testSocketDumpStateRedactsInBuffer);
+    CPPUNIT_TEST(testSocketDumpStateKeepsWebSocketPayload);
     CPPUNIT_TEST(testSslHostname);
     CPPUNIT_TEST(testInvalidURI);
     CPPUNIT_TEST(testIPv6Host);
@@ -78,6 +122,12 @@ class HttpRequestTests final : public CPPUNIT_NS::TestFixture
 
     void testTransientStatusCodes();
     void testParseRetryAfter();
+    void testDumpStateRedactsSessionId();
+    void testDumpStateRedactsCredentials();
+    void testDumpStateRedactsSetCookie();
+    void testSocketDumpStateRedactsSessionId();
+    void testSocketDumpStateRedactsInBuffer();
+    void testSocketDumpStateKeepsWebSocketPayload();
     void testSslHostname();
     void testInvalidURI();
     void testIPv6Host();
@@ -184,6 +234,149 @@ void HttpRequestTests::testSslHostname()
         LOK_ASSERT_EQUAL(host, socket->getSslServername());
     }
 #endif
+}
+
+// Request and session state dumps should redact session_id query values.
+void HttpRequestTests::testDumpStateRedactsSessionId()
+{
+    constexpr std::string_view testname = __func__;
+
+    const std::string secret = "cool-0123456789abcdef";
+    // /status/200 returns an empty body, leaving the request URL as the only carrier of secret.
+    http::Request request("/status/200?session_id=" + secret);
+
+    std::ostringstream requestDump;
+    request.dumpState(requestDump, "");
+    LOK_ASSERT(requestDump.str().find(secret) == std::string::npos);
+    LOK_ASSERT(requestDump.str().find("<hidden>") != std::string::npos);
+
+    auto session = http::Session::create(_localUri);
+    LOK_ASSERT(session);
+    session->setTimeout(DefTimeoutSeconds);
+    const std::shared_ptr<const http::Response> response = session->syncRequest(request);
+    LOK_ASSERT(response->done());
+
+    std::ostringstream sessionDump;
+    session->dumpState(sessionDump, "");
+    LOK_ASSERT(sessionDump.str().find(secret) == std::string::npos);
+    LOK_ASSERT(sessionDump.str().find("<hidden>") != std::string::npos);
+}
+
+// Request state dumps should keep credential header names but redact their values.
+void HttpRequestTests::testDumpStateRedactsCredentials()
+{
+    constexpr std::string_view testname = __func__;
+
+    const std::string secret = "cool-0123456789abcdef";
+    http::Request request("/v1/execute");
+    request.set("Authorization", "Bearer " + secret);
+    request.set("Proxy-Authorization", "Basic " + secret);
+    request.set("Cookie", "session=" + secret);
+
+    std::ostringstream dump;
+    request.dumpState(dump, "");
+    LOK_ASSERT(dump.str().find(secret) == std::string::npos);
+    LOK_ASSERT(dump.str().find("<hidden>") != std::string::npos);
+}
+
+// Response state dumps should redact Set-Cookie and Authorization header values.
+void HttpRequestTests::testDumpStateRedactsSetCookie()
+{
+    constexpr std::string_view testname = __func__;
+
+    const std::string secret = "cool-0123456789abcdef";
+    http::Response response(http::StatusCode::OK);
+    response.set("Set-Cookie", "session=" + secret);
+    response.set("Authorization", "Bearer " + secret);
+
+    std::ostringstream dump;
+    response.dumpState(dump, "");
+    LOK_ASSERT(dump.str().find(secret) == std::string::npos);
+    LOK_ASSERT(dump.str().find("<hidden>") != std::string::npos);
+}
+
+// Socket output dumps should redact session_id in every request line and all credential headers.
+void HttpRequestTests::testSocketDumpStateRedactsSessionId()
+{
+    constexpr std::string_view testname = __func__;
+
+    const std::string secret = "cool-0123456789abcdef";
+    const std::string laterSecret = "cool-fedcba9876543210";
+    std::shared_ptr<StreamSocket> socket = std::make_shared<StreamSocket>(
+        "localhost", -1, Socket::Type::Unix, false, HostType::LocalHost);
+    socket->setHandler(std::make_shared<NullProtocolHandler>());
+
+    http::Request request("/v1/execute?session_id=" + secret);
+    request.setVerb(http::Request::VERB_POST);
+    request.set("Authorization", "Bearer " + secret);
+    request.set("Proxy-Authorization", "Basic " + secret);
+    request.set("Cookie", "session=" + secret);
+    LOK_ASSERT(request.writeData(socket->getOutBuffer(), Socket::DefaultSendBufferSize));
+    // Append a second request line to verify redaction beyond the first line.
+    socket->getOutBuffer().append("GET /v1/execute?session_id=" + laterSecret + " HTTP/1.1\r\n");
+
+    std::ostringstream dump;
+    socket->dumpState(dump);
+    const std::string text = hexDumpText(dump.str());
+    LOK_ASSERT(text.find(secret) == std::string::npos);
+    LOK_ASSERT(text.find(laterSecret) == std::string::npos);
+    LOK_ASSERT(text.find("Authorization: <hidden>") != std::string::npos);
+    LOK_ASSERT(text.find("POST /v1/execute?session_id=<hidden> HTTP/1.1") != std::string::npos);
+    LOK_ASSERT(text.find("GET /v1/execute?session_id=<hidden> HTTP/1.1") != std::string::npos);
+}
+
+// Socket input buffer dumps should redact credential header values.
+void HttpRequestTests::testSocketDumpStateRedactsInBuffer()
+{
+    constexpr std::string_view testname = __func__;
+
+    const std::string secret = "cool-0123456789abcdef";
+    std::shared_ptr<StreamSocket> socket = std::make_shared<StreamSocket>(
+        "localhost", -1, Socket::Type::Unix, false, HostType::LocalHost);
+    socket->setHandler(std::make_shared<NullProtocolHandler>());
+
+    socket->getInBuffer().append("GET /v1/execute HTTP/1.1\r\nCookie: session=" + secret +
+                                 "\r\nAuthorization: Bearer " + secret + "\r\n\r\n");
+
+    std::ostringstream dump;
+    socket->dumpState(dump);
+    const std::string text = hexDumpText(dump.str());
+    LOK_ASSERT(text.find(secret) == std::string::npos);
+    LOK_ASSERT(text.find("<hidden>") != std::string::npos);
+}
+
+// WebSocket socket dumps should keep payload text intact while redacting session_id values.
+void HttpRequestTests::testSocketDumpStateKeepsWebSocketPayload()
+{
+    constexpr std::string_view testname = __func__;
+
+    const std::string secret = "cool-0123456789abcdef";
+
+    // Keep non-HTTP frame text while redacting session_id inside it.
+    std::shared_ptr<StreamSocket> wsSocket = std::make_shared<StreamSocket>(
+        "localhost", -1, Socket::Type::Unix, false, HostType::LocalHost);
+    wsSocket->setHandler(std::make_shared<NullProtocolHandler>());
+    wsSocket->setWebSocket();
+    wsSocket->getInBuffer().append("ws-frame ?session_id=" + secret);
+
+    std::ostringstream wsDump;
+    wsSocket->dumpState(wsDump);
+    const std::string wsText = hexDumpText(wsDump.str());
+    LOK_ASSERT(wsText.find("ws-frame ?session_id=<hidden>") != std::string::npos);
+    LOK_ASSERT(wsText.find(secret) == std::string::npos);
+
+    // Treat a colon in a WebSocket frame as payload rather than an HTTP header.
+    std::shared_ptr<StreamSocket> colonSocket = std::make_shared<StreamSocket>(
+        "localhost", -1, Socket::Type::Unix, false, HostType::LocalHost);
+    colonSocket->setHandler(std::make_shared<NullProtocolHandler>());
+    colonSocket->setWebSocket();
+    colonSocket->getInBuffer().append("ws-frame-two: a:b");
+
+    std::ostringstream colonDump;
+    colonSocket->dumpState(colonDump);
+    const std::string colonText = hexDumpText(colonDump.str());
+    LOK_ASSERT(colonText.find("ws-frame-two: a:b") != std::string::npos);
+    LOK_ASSERT(colonText.find("<hidden>") == std::string::npos);
 }
 
 void HttpRequestTests::testInvalidURI()

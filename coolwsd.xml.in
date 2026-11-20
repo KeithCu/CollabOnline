@@ -331,10 +331,11 @@
       <server_signature desc="Whether to send server signature in HTTP response headers" type="bool" default="@SERVER_SIGNATURE@">@SERVER_SIGNATURE@</server_signature>
       <python_compute desc="Configuration for remote Python compute service used by Calc =PY() formulas">
         <enable desc="Enable remote Python compute service for Calc =PY() formulas." type="bool" default="false">false</enable>
-        <url desc="URL of the remote Python compute service." type="string" default="http://localhost:8000/v1/execute">http://localhost:8000/v1/execute</url>
+        <url desc="URL of the remote Python compute service. Its path ends in /execute; the shared session reset endpoint, .../session/reset, is derived from it." type="string" default="http://localhost:8000/v1/execute">http://localhost:8000/v1/execute</url>
         <api_key desc="Optional shared secret sent as Authorization: Bearer …. Empty = no auth header (local/dev)." type="string" default=""></api_key>
         <timeout_secs desc="Script timeout for compute POSTs (seconds); coolwsd waits a few seconds longer so the service answers first. No automatic retries: formula execution is not idempotent." type="int" default="60">60</timeout_secs>
         <max_payload_bytes desc="Largest =PY() request and result, in bytes. 0 or less means the default." type="int" default="16777216">16777216</max_payload_bytes>
+        <session desc="Python namespace of the =PY() cells of an open document. isolated: every cell runs alone. document: the cells of a document whose custom property PythonSharedSession (File > Properties > Custom Properties) is true run in one namespace on the service, one request at a time, in the order Calc calculates them; it is dropped when the document closes (where the url has a reset endpoint). The cells of other documents run isolated. Any other value means isolated. A kit reads this when it starts and coolwsd on each request, so switching to document needs new kits, while switching to isolated runs open documents isolated at once. Sharing needs a compute service that supports session_id (writeragent 0.9.5 or later) and an AddIn that sends shared=1; without it the cells run isolated." type="string" default="isolated">isolated</session>
       </python_compute>
     </security>
 

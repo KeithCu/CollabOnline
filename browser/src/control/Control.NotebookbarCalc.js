@@ -2729,6 +2729,20 @@ window.L.Control.NotebookbarCalc = window.L.Control.NotebookbarWriter.extend({
 			},
 		];
 
+		// Only where the server gives documents a shared Python session and this view may edit.
+		if (window.enablePythonSession && !this.map.isReadOnlyMode())
+			content = content.concat([
+				{ type: 'separator', id: 'data-statisticsmenu-break', orientation: 'vertical' },
+				{
+					'id': 'data-reset-python-session',
+					'class': 'unoresetpythonsession',
+					'type': 'bigcustomtoolitem',
+					'text': _('Reset Python Session'),
+					'command': 'resetpythonsession',
+					'accessibility': { focusBack: true,	combination: 'PY', de: null }
+				},
+			]);
+
 		return this.getTabPage('Data', content);
 	},
 

@@ -76,6 +76,7 @@
 /// <reference path="./Util.test.ts" />
 /// <reference path="./ViewLayout.test.ts" />
 /// <reference path="./ServerCommand.test.ts" />
+/// <reference path="./SocketPythonSession.test.ts" />
 /// <reference path="./SocketReload.test.ts" />
 /// <reference path="./AccessibilityNotice.test.ts" />
 /// <reference path="./SocketSaveFailed.test.ts" />

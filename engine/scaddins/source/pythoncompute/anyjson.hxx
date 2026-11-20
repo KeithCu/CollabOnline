@@ -34,7 +34,8 @@ SAL_DLLPUBLIC_EXPORT cpo::uno::Any makeFormulaErrorAny(FormulaError e);
  *  Classic normalize_python_data_shape. */
 SAL_DLLPUBLIC_EXPORT std::string buildDataJson(const cpo::uno::Sequence<cpo::uno::Any>& aData);
 
-/** How a service result envelope was classified. Every kind sets rOut to a cell value. */
+/** How a service result envelope was classified. Every kind sets ReplyResult::aValue to a cell
+ *  value. */
 enum class ResultKind
 {
     Ok, ///< a result value
@@ -47,19 +48,25 @@ enum class ResultKind
                     ///< pending request (dropped by the caller)
 };
 
+/** Parsed service reply returned by jsonResultToAny(). */
+struct ReplyResult
+{
+    ResultKind eKind = ResultKind::ServiceError;
+    cpo::uno::Any aValue;
+    OUString sError;
+    /// Top-level string "id", or empty if none. Kept on a parse error or exception.
+    OUString sId;
+    /// True when the service reported "session_reset": true (lost or evicted namespace).
+    bool bSessionReset = false;
+};
+
 /**
- * Parse jsonUtf8 into rOut for ScUnoAddInCall::SetResult, decoding the first "images" entry
- * to an XGraphic in place of "result".
- *
- * If pId is set, store the top-level "id" there, or empty if it is absent or invalid. An id
- * read before a parse error or exception is kept.
- *
- * If rIsPending returns false for a reply that parses, set rOut to #N/A and return
- * TransientError without converting or decoding.
+ * Parse jsonUtf8 into a ReplyResult, decoding the first "images" entry to an XGraphic
+ * instead of "result". Keeps any "id" read before an error. Sets #N/A and TransientError
+ * without decoding if rIsPending returns false.
  */
-SAL_DLLPUBLIC_EXPORT ResultKind jsonResultToAny(
-    std::string_view jsonUtf8, cpo::uno::Any& rOut, OUString& rError, OUString* pId = nullptr,
-    const std::function<bool(const OUString&)>& rIsPending = nullptr);
+SAL_DLLPUBLIC_EXPORT ReplyResult jsonResultToAny(
+    std::string_view jsonUtf8, const std::function<bool(const OUString&)>& rIsPending = nullptr);
 } // namespace co::pythoncompute
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

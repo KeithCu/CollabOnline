@@ -2603,6 +2603,28 @@ bool ClientSession::_handleInput(const char *buffer, std::size_t length)
 
         return true;
     }
+    else if (tokens.equals(0, "resetpythonsession"))
+    {
+        if (tokens.size() != 1)
+        {
+            LOG_ERR("Bad syntax for: " << firstLine);
+            sendTextFrameAndLogError("error: cmd=resetpythonsession kind=syntax");
+            return false;
+        }
+        // Reject read-only views because resetting recalculates the document's formulas.
+        if (isReadOnly())
+        {
+            LOG_DBG("Refusing resetpythonsession from read-only session [" << getId() << ']');
+            sendTextFrameAndLogError("error: cmd=resetpythonsession kind=readonly");
+            return true;
+        }
+#if (defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE) && !MOBILEAPP
+        docBroker->resetPythonSession(client_from_this());
+#else
+        sendTextFrameAndLogError("error: cmd=resetpythonsession kind=unsupported");
+#endif
+        return true;
+    }
     else if (tokens.equals(0, "dialogevent"))
     {
         if (tokens.size() > 2)

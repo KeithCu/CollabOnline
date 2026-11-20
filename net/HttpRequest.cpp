@@ -381,9 +381,11 @@ bool Request::writeData(Buffer& out, std::size_t capacity)
         if (!hasOnlyValidRequestLineBytes(getVerb()) || !hasOnlyValidRequestLineBytes(getUrl()) ||
             !hasOnlyValidRequestLineBytes(getVersion()))
         {
+            const std::string urlForLog = Anonymizer::hideAuthorization(getUrl());
             LOG_ERR("Not sending a request whose request line holds a byte it cannot carry: ["
                     << HexUtil::stringifyHexLine(
-                           getUrl(), 0, std::min(getUrl().size(), Header::MaxLoggedFieldBytes))
+                           urlForLog, 0,
+                           std::min(urlForLog.size(), Header::MaxLoggedFieldBytes))
                     << ']');
             return false;
         }
@@ -1192,8 +1194,10 @@ std::shared_ptr<Session> Session::create(std::string host, Protocol protocol, in
     std::string portString;
     if (!net::parseUri(host, scheme, hostname, portString))
     {
-        LOG_ERR_S("Invalid URI [" << host << "] to http::Session::create");
-        throw std::runtime_error("Invalid URI [" + host + "] to http::Session::create.");
+        LOG_ERR_S("Invalid URI [" << Anonymizer::hideAuthorization(host)
+                                  << "] to http::Session::create");
+        throw std::runtime_error("Invalid URI [" + Anonymizer::hideAuthorization(host) +
+                                 "] to http::Session::create.");
     }
 
     if (!scheme.empty())
@@ -1526,7 +1530,17 @@ void Response::dumpState(std::ostream& os, const std::string& indent) const
     os << indent << "\theaders: ";
 
     std::string childIndent = indent + '\t';
-    Util::joinPair(os, _header, childIndent);
+    // Mask credential header values (including Set-Cookie) while keeping header names.
+    Header::Container headers;
+    headers.reserve(_header.size());
+    for (const auto& pair : _header)
+    {
+        if (isCredentialHeader(pair.first))
+            headers.emplace_back(pair.first, std::string(HiddenValue));
+        else
+            headers.push_back(pair);
+    }
+    Util::joinPair(os, headers, childIndent);
     os << indent;
     HexUtil::dumpHex(os, _body, "\tbody:\n", Util::replace(std::move(childIndent), "\n", "").c_str());
 }
@@ -1588,7 +1602,8 @@ std::shared_ptr<Session> Session::create(const std::string& uri)
     std::string portString;
     if (!net::parseUri(uri, scheme, hostname, portString))
     {
-        LOG_ERR_S("Invalid URI [" << uri << "] to http::Session::create");
+        LOG_ERR_S("Invalid URI [" << Anonymizer::hideAuthorization(uri)
+                                  << "] to http::Session::create");
         return nullptr;
     }
 
@@ -1601,7 +1616,8 @@ std::shared_ptr<Session> Session::create(const std::string& uri)
     if (success && port > 0)
         return create(std::move(hostname), protocol, port);
 
-    LOG_ERR_S("Invalid port [" << portString << "] in URI [" << uri
+    LOG_ERR_S("Invalid port [" << portString << "] in URI ["
+                               << Anonymizer::hideAuthorization(uri)
                                << "] to http::Session::create");
     return nullptr;
 }
@@ -1624,7 +1640,7 @@ Session::syncDownload(const Request& req, const std::string& saveToFilePath, Soc
                       int64_t bodySizeLimit)
 {
     LOG_TRC_S("syncDownload: " << req.getVerb() << ' ' << host() << ':' << port() << ' '
-                               << req.getUrl());
+                               << Anonymizer::hideAuthorization(req.getUrl()));
 
     newRequest(req, false);
 
@@ -1640,7 +1656,7 @@ std::shared_ptr<const Response> Session::syncRequest(const Request& req,
                                                      std::chrono::milliseconds timeout)
 {
     LOG_TRC("syncRequest: " << req.getVerb() << ' ' << host() << ':' << port() << ' '
-                            << req.getUrl());
+                            << Anonymizer::hideAuthorization(req.getUrl()));
 
     const auto origTimeout = getTimeout();
     setTimeout(timeout);
@@ -1676,7 +1692,8 @@ bool Session::asyncRequest(const Request& req, const std::weak_ptr<SocketPoll>& 
     }
 
     LOG_TRC("New asyncRequest on [" << socketPoll->name() << "]: " << req.getVerb() << ' '
-                                    << host() << ':' << port() << ' ' << req.getUrl());
+                                    << host() << ':' << port() << ' '
+                                    << Anonymizer::hideAuthorization(req.getUrl()));
 
     newRequest(req, asyncShutdownOnFinish);
 
@@ -1693,7 +1710,8 @@ bool Session::asyncRequest(const Request& req, const std::weak_ptr<SocketPoll>& 
     }
 
     LOG_DBG("Starting asyncRequest on [" << socketPoll->name() << "]: " << req.getVerb() << ' '
-                                         << host() << ':' << port() << ' ' << req.getUrl());
+                                         << host() << ':' << port() << ' '
+                                         << Anonymizer::hideAuthorization(req.getUrl()));
     return true;
 }
 
@@ -1781,7 +1799,7 @@ bool Session::syncRequestImpl(SocketPoll& poller)
     }
 
     LOG_TRC("Starting syncRequest: " << _request.getVerb() << ' ' << host() << ':' << port()
-                                     << ' ' << _request.getUrl());
+                                     << ' ' << Anonymizer::hideAuthorization(_request.getUrl()));
 
     poller.poll(timeout);
     while (!_response->done())

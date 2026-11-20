@@ -561,6 +561,10 @@ public:
     /// Return access to the engine document instance.
     std::shared_ptr<COKitDocument> getLOKitDocument();
 
+    /// Recalculate the document's =PY() cells through a live view after a session reset.
+    /// Does nothing when no view is open.
+    void recalcPythonCells();
+
     const std::string& getObfuscatedFileId() const { return _obfuscatedFileId; }
 
     bool isBackgroundSaveProcess() const { return _isBgSaveProcess; }

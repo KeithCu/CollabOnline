@@ -3679,8 +3679,13 @@ void Document::drainQueue()
                 // view cannot drop it. Queued, so never handled during load.
                 std::string_view body(input.data(), input.size());
                 body.remove_prefix(std::string_view("pythoncomputeresult:").size());
-                const std::string json(Util::trimmed(body));
-                pythoncompute::completeFromJson(json);
+                pythoncompute::completeFromJson(*this, Util::trimmed(body));
+            }
+            else if (tokens.equals(0, "pythoncomputesessionreset:"))
+            {
+                // Mark every Ok shared result to rerun (claimed or not) and recalculate
+                // only =PY() cells.
+                pythoncompute::sessionReset(*this);
             }
             else
             {
@@ -3758,6 +3763,24 @@ std::shared_ptr<COKitDocument> Document::getLOKitDocument()
 
     return _loKitDocument;
 }
+
+#if PYTHON_COMPUTE_ENABLED
+void Document::recalcPythonCells()
+{
+    if (!_loKitDocument)
+        return;
+    // Dispatch the document-level command through any live view, as postUnoCommand requires one.
+    for (const auto& it : _sessions)
+    {
+        const std::shared_ptr<ChildSession>& session = it.second;
+        if (!session || session->isCloseFrame() || session->getViewId() < 0)
+            continue;
+        _loKitDocument->setView(session->getViewId());
+        _loKitDocument->postUnoCommand(".uno:ResetPythonSession", nullptr, false);
+        return;
+    }
+}
+#endif
 
 void Document::postForceModifiedCommand(bool modified)
 {
@@ -5296,7 +5319,13 @@ void lokit_main(
         // security.python_compute.enable on; without it the AddIn answers the Blocked error
         // (#BLOCKED!) and queues nothing.
         if (ConfigUtil::getBool("security.python_compute.enable", false))
+        {
             ::setenv("COOL_PYTHON_COMPUTE", "1", 1);
+            // Export the session mode before the first =PY() call runs (before ensureWakeup).
+            ::setenv("COOL_PYTHON_COMPUTE_SESSION",
+                     ConfigUtil::getString("security.python_compute.session", "isolated").c_str(),
+                     1);
+        }
 #endif
 
         LOG_DBG("Initializing COKit with instdir [" << instdir_path << "] and userdir ["

@@ -18,7 +18,14 @@
 #include <string_view>
 #include <vector>
 
+#include <com/sun/star/beans/PropertyAttribute.hpp>
+#include <com/sun/star/beans/XPropertyContainer.hpp>
+#include <com/sun/star/beans/XPropertySet.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+
 #include <bridge.h>
+#include <comphelper/servicehelper.hxx>
 #include <tools/color.hxx>
 #include <tools/json_writer.hxx>
 #include <vcl/BitmapReadAccess.hxx>
@@ -31,6 +38,8 @@
 #include <docuno.hxx>
 #include <sctestviewcallback.hxx>
 #include <viewdata.hxx>
+
+using namespace com::sun::star;
 
 namespace
 {
@@ -53,6 +62,7 @@ struct PythonComputeScope
     {
         pythoncompute_reset_for_tests();
         unsetenv("COOL_PYTHON_COMPUTE");
+        unsetenv("COOL_PYTHON_COMPUTE_SESSION");
     }
 };
 
@@ -82,6 +92,26 @@ void answerWithImage(std::string_view aImage)
     const OString aReply = aWriter.finishAndGetAsOString();
     SolarMutexReleaser aReleaser; // complete takes Solar itself
     CPPUNIT_ASSERT_EQUAL(1, pythoncompute_complete(aReply.getStr(), aReply.getLength()));
+}
+
+// Answer the one queued =PY() request with fResult.
+bool answerValueRequest(double fResult)
+{
+    std::string aId;
+    int nEmits = 0;
+    {
+        SolarMutexReleaser aReleaser;
+        nEmits = pythoncompute_take_requests(takeId, &aId);
+    }
+    if (nEmits != 1)
+        return false;
+    tools::JsonWriter aWriter;
+    aWriter.put("id", aId);
+    aWriter.put("status", "ok");
+    aWriter.put("result", fResult);
+    const OString aReply = aWriter.finishAndGetAsOString();
+    SolarMutexReleaser aReleaser;
+    return pythoncompute_complete(aReply.getStr(), aReply.getLength()) == 1;
 }
 
 // Get the color at the middle of B2's tile, when columns A and B and rows 1 and 2
@@ -143,6 +173,84 @@ CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonComputeImageInvalidatesTile
     Scheduler::ProcessEventsToIdle();
     CPPUNIT_ASSERT(aView.m_bInvalidateTiles);
     CPPUNIT_ASSERT_EQUAL(COL_LIGHTBLUE, middleOfB2(*pModelObj));
+}
+
+// Saving and reloading as ODS or XLSX should keep the PythonSharedSession property
+// and leave the =PY() formula text unchanged.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonSharedSessionPropertyRoundTrip)
+{
+    createDoc("empty.ods");
+    const auto getDoc = [this]() -> ScDocument& {
+        ScModelObj* pModelObj = comphelper::getFromUnoTunnel<ScModelObj>(mxComponent);
+        CPPUNIT_ASSERT(pModelObj);
+        return *pModelObj->GetDocument();
+    };
+    getDoc().SetString(ScAddress(0, 0, 0), u"=PY(\"result=1\")"_ustr);
+    // Without a compute kit, =PY() evaluates to #BLOCKED! immediately.
+    CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, getDoc().GetString(ScAddress(0, 0, 0)));
+
+    // Enable the shared session property on the document.
+    cpo::uno::Reference<document::XDocumentPropertiesSupplier> xSupplier(mxComponent,
+                                                                         cpo::uno::UNO_QUERY_THROW);
+    xSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
+        u"PythonSharedSession"_ustr, beans::PropertyAttribute::REMOVABLE, cpo::uno::Any(true));
+
+    // Verify that PythonSharedSession survived reload as boolean true.
+    const auto checkProperty = [this]() {
+        cpo::uno::Reference<document::XDocumentPropertiesSupplier> xReloaded(
+            mxComponent, cpo::uno::UNO_QUERY_THROW);
+        cpo::uno::Reference<beans::XPropertySet> xUser(
+            xReloaded->getDocumentProperties()->getUserDefinedProperties(),
+            cpo::uno::UNO_QUERY_THROW);
+        const cpo::uno::Any aValue = xUser->getPropertyValue(u"PythonSharedSession"_ustr);
+        CPPUNIT_ASSERT_EQUAL(cpo::uno::TypeClass_BOOLEAN, aValue.getValueTypeClass());
+        CPPUNIT_ASSERT(aValue.get<bool>());
+    };
+
+    // ODS should preserve the property and the formula text.
+    saveAndReload(TestFilter::ODS);
+    checkProperty();
+    CPPUNIT_ASSERT_EQUAL(u"=PY(\"result=1\")"_ustr, getDoc().GetFormula(0, 0, 0));
+    CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, getDoc().GetString(ScAddress(0, 0, 0)));
+
+    // XLSX should preserve the property as well.
+    saveAndReload(TestFilter::XLSX);
+    checkProperty();
+}
+
+// Resetting the Python session should recalculate the document's =PY() cells
+// and mark them pending again.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonResetSessionCommandRerunsPythonCells)
+{
+    PythonComputeScope aScope;
+    setenv("COOL_PYTHON_COMPUTE_SESSION", "document", 1);
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    ScDocument& rDoc = *pModelObj->GetDocument();
+    cpo::uno::Reference<document::XDocumentPropertiesSupplier> xSupplier(mxComponent,
+                                                                         cpo::uno::UNO_QUERY_THROW);
+    xSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
+        u"PythonSharedSession"_ustr, beans::PropertyAttribute::REMOVABLE, cpo::uno::Any(true));
+
+    // Evaluate A1 once in the shared session.
+    const ScAddress aA1(0, 0, 0);
+    rDoc.SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    rDoc.CalcAll();
+    CPPUNIT_ASSERT(answerValueRequest(1.0));
+    rDoc.CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(u"1"_ustr, rDoc.GetString(aA1));
+
+    // Reset the shared session and dispatch the reset command to queue a rerun.
+    pythoncompute_session_reset();
+    dispatchCommand(mxComponent, u".uno:ResetPythonSession"_ustr, {});
+    std::string aId;
+    int nEmits = 0;
+    {
+        SolarMutexReleaser aReleaser;
+        nEmits = pythoncompute_take_requests(takeId, &aId);
+    }
+    CPPUNIT_ASSERT_EQUAL(1, nEmits);
+    // Draining the rerun should mark A1 #BUSY!.
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, rDoc.GetString(aA1));
 }
 
 CPPUNIT_PLUGIN_IMPLEMENT();

@@ -38,9 +38,10 @@ struct ComputeRequest
     std::int32_t codeLen;
     const char* data; // JSON, or null when no data argument was passed
     std::int32_t dataLen;
+    std::int32_t shared; // 1 if the call asks for the document's shared session, else 0
 };
 
-static_assert(sizeof(ComputeRequest) == 6 * sizeof(const char*),
+static_assert(sizeof(ComputeRequest) == 5 * sizeof(const char*) + 2 * sizeof(std::int32_t),
               "ComputeRequest must match pythoncompute_request in bridge.h");
 static_assert(offsetof(ComputeRequest, id) == 0, "ComputeRequest::id must match bridge.h");
 static_assert(offsetof(ComputeRequest, idLen) == 1 * sizeof(const char*),
@@ -53,6 +54,8 @@ static_assert(offsetof(ComputeRequest, data) == 4 * sizeof(const char*),
               "ComputeRequest::data must match bridge.h");
 static_assert(offsetof(ComputeRequest, dataLen) == 5 * sizeof(const char*),
               "ComputeRequest::dataLen must match bridge.h");
+static_assert(offsetof(ComputeRequest, shared) == 5 * sizeof(const char*) + sizeof(std::int32_t),
+              "ComputeRequest::shared must match bridge.h");
 
 using WakeupFn = void (*)();
 using RequestFn = int (*)(void* userdata, const ComputeRequest* request);
@@ -60,6 +63,8 @@ using SetWakeupFn = void (*)(WakeupFn);
 using SetMaxPayloadFn = void (*)(std::int64_t);
 using TakeRequestsFn = int (*)(RequestFn, void*);
 using CompleteFn = int (*)(const char* jsonUtf8, std::int32_t len);
+using SessionResetFn = void (*)();
+using TakeSessionResetFn = int (*)();
 
 /// Matches security.python_compute.max_payload_bytes in coolwsd.xml.in.
 constexpr std::int64_t DEFAULT_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
@@ -69,6 +74,10 @@ SetWakeupFn gSetWakeup = nullptr;
 SetMaxPayloadFn gSetMaxPayload = nullptr;
 TakeRequestsFn gTakeRequests = nullptr;
 CompleteFn gComplete = nullptr;
+// Optional: without it, a session reset reruns no cells.
+SessionResetFn gSessionReset = nullptr;
+// Optional: reports whether a reply signalled a service-side session reset.
+TakeSessionResetFn gTakeSessionReset = nullptr;
 bool gInstalled = false;
 
 void assertKitThread()
@@ -99,6 +108,10 @@ bool resolveSymbols()
         = reinterpret_cast<SetMaxPayloadFn>(findSymbol("pythoncompute_set_max_payload_bytes"));
     gTakeRequests = reinterpret_cast<TakeRequestsFn>(findSymbol("pythoncompute_take_requests"));
     gComplete = reinterpret_cast<CompleteFn>(findSymbol("pythoncompute_complete"));
+    gSessionReset
+        = reinterpret_cast<SessionResetFn>(findSymbol("pythoncompute_session_reset"));
+    gTakeSessionReset = reinterpret_cast<TakeSessionResetFn>(
+        findSymbol("pythoncompute_take_session_reset"));
     if (gSetMaxPayload && gTakeRequests && gComplete)
         return true;
     gComplete = nullptr; // never half-installed
@@ -129,14 +142,16 @@ void wakeup()
         poll->addCallback([] { drainMainDocument(); });
 }
 
-// Build the binary frame: "pythoncompute: id=<n> code=<n>[ data=<n>]\n", followed by the id,
-// code, and data bytes in that order.
+// Build the binary frame: "pythoncompute: id=<n> code=<n>[ data=<n>][ shared=1]\n", followed
+// by the id, code, and data bytes in order. "shared=1" is a flag with no body part.
 std::string buildFrame(const ComputeRequest& request)
 {
     std::string frame = "pythoncompute: id=" + std::to_string(request.idLen)
                         + " code=" + std::to_string(request.codeLen);
     if (request.data)
         frame += " data=" + std::to_string(request.dataLen);
+    if (request.shared)
+        frame += " shared=1";
     frame += '\n';
     frame.reserve(frame.size() + static_cast<std::size_t>(request.idLen)
                   + static_cast<std::size_t>(request.codeLen)
@@ -199,7 +214,7 @@ void drain(Document& doc)
     LOG_DBG("pythoncompute: drained " << sent << " request(s)");
 }
 
-void completeFromJson(const std::string& json)
+void completeFromJson(Document& doc, std::string_view json)
 {
     assertKitThread();
     if (!gComplete)
@@ -212,6 +227,34 @@ void completeFromJson(const std::string& json)
         LOG_WRN("pythoncompute: invalid result body, bytes=" << json.size());
     else if (rc == 0)
         LOG_DBG("pythoncompute: late or unknown result id, ignored");
+
+    // Recalculate =PY() cells once if the service lost the shared session.
+    // The AddIn throttles repeat triggers until idle past its retry window.
+    if (gTakeSessionReset && gTakeSessionReset())
+    {
+        LOG_INF("pythoncompute: service session reset; recalculating the document's =PY() cells");
+        sessionReset(doc);
+    }
+}
+
+void sessionReset(Document& doc)
+{
+    assertKitThread();
+    if (!gComplete || !gSessionReset)
+        return;
+    gSessionReset();
+    try
+    {
+        doc.recalcPythonCells();
+    }
+    catch (const std::exception& ex)
+    {
+        LOG_ERR("pythoncompute: recalculating the =PY() cells failed: " << ex.what());
+    }
+    catch (...)
+    {
+        LOG_ERR_S("pythoncompute: recalculating the =PY() cells failed");
+    }
 }
 } // namespace pythoncompute
 
@@ -221,7 +264,8 @@ namespace pythoncompute
 {
 void ensureWakeup() {}
 void drain(Document&) {}
-void completeFromJson(const std::string&) {}
+void completeFromJson(Document&, std::string_view) {}
+void sessionReset(Document&) {}
 } // namespace pythoncompute
 
 #endif

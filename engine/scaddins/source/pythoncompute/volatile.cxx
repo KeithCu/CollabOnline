@@ -32,6 +32,20 @@ PythonComputeVolatileResult::PythonComputeVolatileResult(std::string sCacheKey)
 
 PythonComputeVolatileResult::~PythonComputeVolatileResult() = default;
 
+bool PythonComputeVolatileResult::claim(const table::CellAddress&)
+{
+    // Catch all exceptions because Calc calls claim() during interpretation.
+    try
+    {
+        return claimResult(this);
+    }
+    catch (...)
+    {
+        SAL_WARN("scaddins.pythoncompute", "claim: exception");
+        return false;
+    }
+}
+
 void PythonComputeVolatileResult::finish(const cpo::uno::Any& aValue)
 {
     // Listener and result state are SolarMutex-only. Callers already hold it; the guard

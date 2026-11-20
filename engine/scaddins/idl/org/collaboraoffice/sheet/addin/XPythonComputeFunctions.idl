@@ -13,6 +13,7 @@
 #define INCLUDED_SCADDINS_IDL_ORG_COLLABORAOFFICE_SHEET_ADDIN_XPYTHONCOMPUTEFUNCTIONS_IDL
 
 #include <cpo/uno/XInterface.idl>
+#include <com/sun/star/beans/XPropertySet.idl>
 #include <com/sun/star/lang/IllegalArgumentException.idl>
 #include <com/sun/star/table/CellAddress.idl>
 
@@ -23,13 +24,19 @@ interface XPythonComputeFunctions : cpo::uno::XInterface
 {
     /** Execute Python; returns XVolatileResult (interim Busy error, shown as #BUSY!, then a
         ResultEvent). callerCell is filled by Calc with the calling cell's address (hidden from
-        the formula signature) or (-1, -1, -1) outside a document cell. */
+        the formula signature) or (-1, -1, -1) outside a document cell.
+        @param caller
+            Hidden argument that Calc fills in: a caller object exposing the document's settings
+            and properties (empty properties when there is no document). Not part of formulas or
+            files. */
     any getPy( [in] com::sun::star::table::CellAddress callerCell,
+               [in] com::sun::star::beans::XPropertySet caller,
                [in] string code, [in] sequence<any> data )
         raises( com::sun::star::lang::IllegalArgumentException );
 
     /** Alias for getPy (display name PYTHON). */
     any getPython( [in] com::sun::star::table::CellAddress callerCell,
+                   [in] com::sun::star::beans::XPropertySet caller,
                    [in] string code, [in] sequence<any> data )
         raises( com::sun::star::lang::IllegalArgumentException );
 };

@@ -1133,6 +1133,8 @@ class Menubar extends window.L.Control {
 				{uno: '.uno:TextToColumns'},
 				{uno: '.uno:Calculate'},
 				{uno: '.uno:ConvertFormulaToValue'},
+				// Only where the server gives documents a shared Python session.
+				{name: _('Reset Python Session'), id: 'resetpythonsession', type: 'action'},
 				{type: 'separator'},
 				{uno: '.uno:DataFilterAutoFilter'},
 				{name: _UNO('.uno:FilterMenu', 'spreadsheet'), type: 'menu', menu: [
@@ -2746,6 +2748,7 @@ class Menubar extends window.L.Control {
 			|| id === 'deletepage'
 			|| id === 'remotelink'
 			|| id === 'remoteaicontent'
+			|| id === 'resetpythonsession'
 			|| id === 'toggledarktheme'
 			|| id === 'invertbackground'
 			|| id === 'home-search'
@@ -3075,6 +3078,7 @@ class Menubar extends window.L.Control {
 			case 'last-mod':
 			case 'save':
 			case 'runmacro':
+			case 'resetpythonsession':
 			case 'pagesetup':
 			case 'watermark':
 			case 'properties':
@@ -3099,6 +3103,9 @@ class Menubar extends window.L.Control {
 		}
 
 		if (menuItem.id === 'runmacro' && !window.enableMacrosExecution)
+			return false;
+
+		if (menuItem.id === 'resetpythonsession' && !window.enablePythonSession)
 			return false;
 
 		if (menuItem.type === 'action') {

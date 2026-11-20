@@ -13,6 +13,9 @@
 #include "anyjson.hxx"
 #include "bridge.hxx"
 
+#include <com/sun/star/beans/XPropertySetInfo.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <com/sun/star/lang/IllegalArgumentException.hpp>
 #include <cpo/uno/XComponentContext.hpp>
 #include <cpo/uno/XInterface.hpp>
@@ -26,6 +29,45 @@ using namespace co::pythoncompute;
 
 constexpr OUString ADDIN_SERVICE = u"com.sun.star.sheet.AddIn"_ustr;
 constexpr OUString MY_SERVICE = u"org.collaboraoffice.sheet.addin.PythonComputeFunctions"_ustr;
+// User-defined document property opting the document into a shared session.
+constexpr OUString SHARED_SESSION_PROPERTY = u"PythonSharedSession"_ustr;
+
+namespace
+{
+// Get the calling document's user-defined properties, or empty when xCaller supplies none.
+uno::Reference<beans::XPropertySet>
+documentUserProperties(const uno::Reference<beans::XPropertySet>& xCaller)
+{
+    const uno::Reference<document::XDocumentPropertiesSupplier> xSupplier(xCaller,
+                                                                          uno::UNO_QUERY);
+    if (!xSupplier.is())
+        return {};
+    const uno::Reference<document::XDocumentProperties> xProps
+        = xSupplier->getDocumentProperties();
+    if (!xProps.is())
+        return {};
+    return uno::Reference<beans::XPropertySet>(xProps->getUserDefinedProperties(),
+                                               uno::UNO_QUERY);
+}
+
+// Get user-defined property rName from xUser, or void if absent.
+uno::Any userProperty(const uno::Reference<beans::XPropertySet>& xUser, const OUString& rName)
+{
+    if (!xUser.is())
+        return {};
+    const uno::Reference<beans::XPropertySetInfo> xInfo = xUser->getPropertySetInfo();
+    if (!xInfo.is() || !xInfo->hasPropertyByName(rName))
+        return {};
+    return xUser->getPropertyValue(rName);
+}
+
+// Test whether xUser has boolean PythonSharedSession set to true.
+bool documentAsksSharedSession(const uno::Reference<beans::XPropertySet>& xUser)
+{
+    bool bShared = false;
+    return (userProperty(xUser, SHARED_SESSION_PROPERTY) >>= bShared) && bShared;
+}
+} // namespace
 
 extern "C" SAL_DLLPUBLIC_EXPORT cpo::uno::XInterface*
 scaddins_CollaboraOfficePythonComputeAddIn_get_implementation(
@@ -43,13 +85,14 @@ ScaPythonComputeAddIn::ScaPythonComputeAddIn()
 ScaPythonComputeAddIn::~ScaPythonComputeAddIn() = default;
 
 cpo::uno::Any ScaPythonComputeAddIn::getPy(const css::table::CellAddress& rCallerCell,
+                                           const uno::Reference<beans::XPropertySet>& xCaller,
                                            const OUString& aCode,
                                            const cpo::uno::Sequence<cpo::uno::Any>& aData)
 {
     // Calc calls add-ins with SolarMutex held; the bridge state relies on it.
     DBG_TESTSOLARMUTEX();
     if (aCode.isEmpty())
-        throw lang::IllegalArgumentException(u"PY() requires non-empty code"_ustr, getXWeak(), 1);
+        throw lang::IllegalArgumentException(u"PY() requires non-empty code"_ustr, getXWeak(), 2);
     SAL_INFO("scaddins.pythoncompute", "getPy cell=(" << rCallerCell.Sheet << ','
                                                       << rCallerCell.Column << ','
                                                       << rCallerCell.Row << ") codeLen="
@@ -60,7 +103,11 @@ cpo::uno::Any ScaPythonComputeAddIn::getPy(const css::table::CellAddress& rCalle
     rtl::Reference<PythonComputeVolatileResult> xVol;
     try
     {
-        xVol = startCompute(rCallerCell, aCode, aData);
+        // coolwsd enforces the session mode and creates the session. The document only requests it.
+        const bool bShared
+            = sessionConfig() == SessionConfig::Document
+              && documentAsksSharedSession(documentUserProperties(xCaller));
+        xVol = startCompute(rCallerCell, aCode, aData, bShared);
     }
     catch (...)
     {
@@ -74,10 +121,11 @@ cpo::uno::Any ScaPythonComputeAddIn::getPy(const css::table::CellAddress& rCalle
 }
 
 cpo::uno::Any ScaPythonComputeAddIn::getPython(const css::table::CellAddress& rCallerCell,
+                                               const uno::Reference<beans::XPropertySet>& xCaller,
                                                const OUString& aCode,
                                                const cpo::uno::Sequence<cpo::uno::Any>& aData)
 {
-    return getPy(rCallerCell, aCode, aData);
+    return getPy(rCallerCell, xCaller, aCode, aData);
 }
 
 OUString ScaPythonComputeAddIn::getServiceName() { return MY_SERVICE; }
@@ -133,11 +181,12 @@ OUString ScaPythonComputeAddIn::getDisplayArgumentName(const OUString& aProgramm
 {
     if (aProgrammaticName != "getPy" && aProgrammaticName != "getPython")
         return {};
+    // Arguments 0 and 1 are the hidden callerCell and caller, which Calc never shows.
     switch (nArgument)
     {
-        case 1:
-            return u"code"_ustr;
         case 2:
+            return u"code"_ustr;
+        case 3:
             return u"data"_ustr;
         default:
             return {};
@@ -151,9 +200,9 @@ OUString ScaPythonComputeAddIn::getArgumentDescription(const OUString& aProgramm
         return {};
     switch (nArgument)
     {
-        case 1:
-            return u"Python source. Assign the return value to result."_ustr;
         case 2:
+            return u"Python source. Assign the return value to result."_ustr;
+        case 3:
             return u"Optional cell range(s) injected as data."_ustr;
         default:
             return {};

@@ -50,6 +50,7 @@ public:
     using const_iterator = std::vector<char>::const_iterator;
 
     std::size_t size() const { return _buffer.size() - _offset; }
+    std::size_t offset() const { return _offset; }
     std::size_t capacity() const { return _buffer.capacity(); }
     bool empty() const { return _offset == _buffer.size(); }
 
@@ -68,6 +69,13 @@ public:
     std::string_view view() const
     {
         return !empty() ? std::string_view(&_buffer[_offset], size()) : std::string_view();
+    }
+
+    /// Return a view of the whole backing buffer, including bytes already consumed before offset.
+    std::string_view rawView() const
+    {
+        return !_buffer.empty() ? std::string_view(_buffer.data(), _buffer.size())
+                                : std::string_view();
     }
 
     void eraseFirst(std::size_t len)

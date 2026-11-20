@@ -1075,6 +1075,7 @@ class LOUtil {
 			hyperlinkdialog: 'inserthyperlink',
 			remotelink: 'inserthyperlink',
 			remoteaicontent: 'sdrespageobjs',
+			resetpythonsession: 'calculate',
 			openhyperlinkoncursor: 'inserthyperlink',
 			pageformatdialog: 'pagedialog',
 			backgroundcolor: 'fillcolor',

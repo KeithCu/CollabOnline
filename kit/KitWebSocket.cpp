@@ -170,6 +170,7 @@ void KitWebSocketHandler::handleMessage(const std::vector<char>& data)
              tokens.equals(0, "getslide") ||
              tokens.equals(0, "paintwindow") || tokens.equals(0, "resizewindow") ||
              tokens.equals(0, "remotedocevent") || tokens.equals(0, "pythoncomputeresult:") ||
+             tokens.equals(0, "pythoncomputesessionreset:") ||
              COOLProtocol::getFirstToken(tokens[0], '-') == "child")
     {
         if (_document)

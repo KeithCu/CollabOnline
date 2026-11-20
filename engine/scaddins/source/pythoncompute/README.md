@@ -12,7 +12,7 @@ off, on desktop, mobile, or an Online built without `--enable-python-compute`) t
 | File | Role |
 |------|------|
 | `addin.*` | `com.sun.star.sheet.AddIn` — `org.collaboraoffice.sheet.addin.PythonComputeFunctions` (`getPy` / `getPython`) |
-| `volatile.*` | `XVolatileResult` and `XVolatileResultHardRecalc` holder |
+| `volatile.*` | `XVolatileResult`, `XVolatileResultHardRecalc` and `XVolatileResultClaim` holder |
 | `anyjson.*` | Calc `Any` ↔ dumb JSON via `tools::JsonWriter` (emit) and one `orcus::json_parser` pass for the reply; decodes the first image with `GraphicFilter` / `ReadDIB`; no NumPy |
 | `bridge.*` / `.h` | Pending map, param cache, outbox + C API (`pythoncompute_set_wakeup`, `pythoncompute_take_requests`, `pythoncompute_complete`) |
 
@@ -20,7 +20,7 @@ off, on desktop, mobile, or an Online built without `--enable-python-compute`) t
 
 ```
 =PY(code; data?) → AddIn → XVolatileResult(Busy, shown as #BUSY!) + request in outbox → wakeup
-                 → (kit poll) take_requests: id, code, data? → pythoncompute: frame (id, code, data?)
+                 → (kit poll) take_requests: id, code, data?, shared → pythoncompute: frame (id, code, data?)
                  → (wsd) multipart/form-data POST (meta, code, data?) → compute service
                  → pythoncomputeresult: (document-level) → complete → ResultEvent
 ```
@@ -36,16 +36,35 @@ bytes of `code` and `data`) and the result. The compute service of WriterAgent 0
 accepts this POST and sends `images[]` with `data_b64`.
 
 The AddIn hands the kit the id, code and data JSON as separate byte ranges
-(`pythoncompute_request`). The kit sends one binary frame: the line
-`pythoncompute: id=<n> code=<n>[ data=<n>]`, with each part's length in bytes, then the parts
-in that order. coolwsd builds `meta` from the id and the `timeout_secs` it also waits on, and
-POSTs it first, then the other parts unchanged; a new part needs an entry in its
-`PYTHON_COMPUTE_PART_TYPES` and may need `kRequestOverheadBytes` (`bridge.hxx`) raised.
+(`pythoncompute_request`), and whether the call asks for the shared session. The kit sends one
+binary frame: the line `pythoncompute: id=<n> code=<n>[ data=<n>][ shared=1]`, with each part's
+length in bytes, then the parts in that order; `shared=1` has no part. coolwsd builds `meta` from
+the id and the `timeout_secs` it also waits on, and POSTs it first, then the other parts
+unchanged; a new part needs an entry in its `PYTHON_COMPUTE_PART_TYPES` and may need
+`kRequestOverheadBytes` (`bridge.hxx`) raised.
 
 The kit finds the C API with `dlsym` (globally, or in the AddIn library for non-merged builds;
 `kit/PythonComputeEmitter.cpp`) on each input batch until found, installs the wakeup then, and
 drains the outbox after load and on each new session; only an ongoing load or a background save
-process holds requests back.
+process holds requests back. The kit exports the session setting in
+`COOL_PYTHON_COMPUTE_SESSION` at process start, so the first `=PY()` already asks for the right
+session.
+
+**Service contract** (writeragent compute service 0.9.5 or later): coolwsd POSTs each request
+to `url` (its path must end in `/execute`), with `?session_id=` in the query, never in the body,
+when the request runs in a shared session. Reset Python Session and the document's close POST an
+empty body to the same path with `/execute` replaced by `/session/reset?session_id=`; only HTTP
+200 with `{"status":"ok"}` is success. Any other reply, 404 included, fails the reset and nothing
+is calculated again. A host outside the KIT allowlist has no reset endpoint, as a path that does not
+end in `/execute` has none. A successful reset makes the document's `=PY()` cells (and only those)
+run again in the new namespace; it is not Hard Recalculate. A reply may also carry
+`"session_reset": true` when the service lost or evicted the namespace: the AddIn logs it and
+asks the kit to run the document's `=PY()` cells once. Later such replies are only logged until no
+request was pending for the transient retry window, so that recalculation, however long it takes,
+cannot retrigger itself; a second loss in a busy document needs Reset Python Session. A
+`session_reset` in the reply to an isolated request is only logged. An older service ignores
+`session_id`, so cells run isolated without any message, and every reset fails. The service learns
+the session from `session_id` alone and never sees `shared`.
 
 **No timeouts here.** coolwsd answers every request it accepts exactly once: the result, an
 error, or its own HTTP timeout (`timeout_secs`, plus a few seconds of slack so the service
@@ -64,10 +83,74 @@ wakeup, which just queues a poll callback. `take_requests` moves the outbox out 
 
 **Identity:** Same `(cell, code, data)` returns the **same** `XVolatileResult` (AddIn.idl). A
 cache hit does not queue a new request. Cache keys are SHA-256 of the calling cell's
-`(sheet, col, row)` (or `(-1, -1, -1)` outside a document cell), the code and the data JSON, so
-two cells with the same formula run independently.
+`(sheet, col, row)` (or `(-1, -1, -1)` outside a document cell), the code, the data JSON, and
+whether the call asks for the shared session, so two cells with the same formula run
+independently.
 
-**Cache entries** are `{weak volatile, Pending|Ok|Error|Rerun, sheet, rerunWhenDone, retryAfter}`.
+**Shared session:** `security.python_compute.session` (which the kit exports in
+`COOL_PYTHON_COMPUTE_SESSION` at start) is `isolated` (the default: every cell runs alone) or
+`document` (all `=PY()` cells of a document whose user-defined property `PythonSharedSession` is
+the boolean `true`, set under File > Properties > Custom Properties, run in one namespace; ODS and
+xlsx keep the property; other documents run isolated). Calc passes a caller object exposing the
+document's properties as `caller` to `getPy` (empty when there is no document), and the
+AddIn reads the property from it on every `getPy` call (a few UNO queries and one property lookup
+per cell, in `document` mode only); a request that is shared says so (`shared=1` in the kit's
+frame), and that is part of its cache key. So changing the property takes effect for the cells
+calculated afterwards; Hard Recalculate applies it to all. A kit reads
+`security.python_compute.session` when it starts and coolwsd on each request, so switching to
+`document` needs new kits, while switching to `isolated` runs open documents isolated at once.
+coolwsd makes the session id and decides again: in `document` mode it shares a request only if it
+says `shared=1`, and that can only select the document's own session. The per-document opt-in is
+enforced by the kit's shared flag alone: coolwsd never reads the property, and a kit that asks
+wrongly can only share its own document's cells. An older AddIn that ignores
+`COOL_PYTHON_COMPUTE_SESSION` never asks, so its cells run isolated.
+
+In a shared session a result also depends on the namespace, so the identity rule changes for
+finished results. Calc claims each `=PY()` result for the formula cell whose own evaluation uses
+it, right after the call and before it listens to it or reads it
+(`XVolatileResultClaim::claim` with the cell address), and the cache entry records that its cell
+claimed its finished `Ok` result. A cell's first claim is its recalculation caused by the
+result's arrival; when the same cell claims it again, `claim` returns true and Calc calls again,
+as it would run a synchronous add-in again; that call sends a new request into the same volatile,
+so Calc keeps its one `ScAddInListener`. One formula with the same call twice shares one run.
+The AddIn keeps no request body after the hand-off. A rerun sets the Busy error but does not tell
+the listeners, since Calc is interpreting: `take_requests`, the kit's drain, tells them after it
+hands off the requests (a posted event tells them if no drain comes first), so the cell keeps its
+last value until then and its dependents see `#BUSY!` as on a first run.
+Claims of pending entries, transient errors inside their retry window and the Blocked error
+change nothing. Hard Recalculate runs every matching entry again (see Cache entries). When the
+service reports that it lost the namespace (`"session_reset": true`), the kit marks only the
+document's `=PY()` cells dirty and recalculates them. After a reset
+(this one or Reset Python Session) every finished shared result runs again at its next call,
+claimed or not, and a shared request that was pending runs once more after its result, as it
+may have run in a namespace without the other cells' state. A cell showing a transient error
+sends again at the first recalculation after its window, in the current namespace. Cells run in
+the order Calc interprets them: the outbox, the kit and coolwsd (one shared request at a time
+per document; isolated ones run beside it) are all first in, first out. There is no dependency
+scheduler: a cell that needs another cell's result must name that cell in `data`.
+
+Limitations: an evaluation that is not a document cell's own formula (the Function Wizard, a
+conditional format, a validation formula, a `LET` or `LAMBDA` body), and the extra evaluations of
+a cell by multiple operations (`MULTIPLE.OPERATIONS`) and by iterative references, do not claim,
+so they show the last result and run the code again only after a reset. A formula entered again
+at an address whose finished result has the same code and data takes that result without a run of
+its own if the address has not claimed it yet, and runs the code again if it has. Results are
+kept by cell address: after a row or column insert or delete moves a cell, its next calculation
+runs the code again. After Reset Python Session, a cell in the
+retry window of a transient error or a `#BLOCKED!` cell does not run again; the former sends again
+after its window. The reset marks only the document's `=PY()` / `=PYTHON()` formula cells dirty and
+recalculates those, so an unrelated formula is not recalculated.
+
+**Pending inputs:** a result with no answer yet is the Busy error (`#BUSY!`). In every session
+mode, isolated included, a `=PY()` call whose argument is a Busy cell, or a range that covers one,
+is not made: it is Busy too, as a formula is for any error argument, so the wait passes on to its
+dependents. The input's result dirties the cell, which then calls. A copy of a Busy cell, such as
+the one undo restores, is dirty, so its next calculation listens to the result again. A cell whose
+text really is `#BUSY!` is data. While a cell is Busy, a recalculation
+of it settles: it reruns no call, and records its claims only once its result is no longer Busy.
+
+**Cache entries** are `{weak volatile, Pending|Ok|Error|Rerun, sheet, rerunWhenDone, retryAfter,
+shared, claimable, claimed}`.
 Results, errors raised by the user's code, and replies that cannot be parsed, are cached like `Ok`
 (change the args or run hard recalc to retry). Hard recalc (`XVolatileResultHardRecalc`) marks
 matching entries `Rerun` (or sets `rerunWhenDone` while `Pending`) and bypasses the transient retry
@@ -107,7 +190,8 @@ new request is `#N/A` (transient); the only pending request is never refused.
 
 **JSON:** Dumb scalar/array `Any` ↔ JSON only (no full JSON object-as-cell model); an object
 inside `result` is `#VALUE!`, and so is a reply whose `status` or `error` is not a string,
-`transient` not a boolean, `images` not an array, or any key or string not valid UTF-8.
+`transient` or `session_reset` not a boolean, `images` not an array, or any key or string not
+valid UTF-8.
 Non-empty lists and rectangular 2D arrays (including N×1 columns) become `sequence<sequence<any>>`
 for Calc matrix formulas; `[]`, `[[]]` and `[[],[]]` are an empty string (an empty cell, like
 `null`). A list that mixes scalars and rows, or whose rows differ in length, or that is nested
@@ -185,3 +269,4 @@ service answers `GET /health`.
 | `api_key` | empty | Optional `Authorization: Bearer …` (omit header when empty) |
 | `timeout_secs` | `60` | Script timeout; wsd waits a few seconds longer |
 | `max_payload_bytes` | `16777216` | Largest request (code and data) and result, in bytes |
+| `session` | `isolated` | `isolated` or `document` (one namespace per document whose `PythonSharedSession` property is true); see Shared session |

@@ -18,7 +18,7 @@
  */
 
 #include <comphelper/processfactory.hxx>
-#include <cppuhelper/implbase1.hxx>
+#include <cppuhelper/implbase2.hxx>
 #include <i18nlangtag/languagetag.hxx>
 #include <utility>
 #include <vcl/graph.hxx>
@@ -32,6 +32,8 @@
 #include <osl/diagnose.h>
 
 #include <com/sun/star/container/XContentEnumerationAccess.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <com/sun/star/frame/XModel.hpp>
 #include <com/sun/star/lang/XMultiServiceFactory.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
@@ -69,6 +71,7 @@
 #include <svl/sharedstring.hxx>
 #include <formulaopt.hxx>
 #include <compiler.hxx>
+#include <docsh.hxx>
 #include <document.hxx>
 #include <docoptio.hxx>
 #include <cassert>
@@ -1540,17 +1543,43 @@ const SfxItemPropertyMap& getDocOptionsPropertyMap()
     return aMap;
 }
 
-/** Give an add-in function the settings and the number formats of its document. */
+/** Give an add-in function the settings, number formats, and properties of its document. */
 class AddInCaller final
-    : public cppu::AggImplInheritanceHelper1<SvNumberFormatsSupplierObj, beans::XPropertySet>
+    : public cppu::AggImplInheritanceHelper2<SvNumberFormatsSupplierObj, beans::XPropertySet,
+                                             document::XDocumentPropertiesSupplier>
 {
+    const ScDocument* mpDoc;
     ScDocOptions maOptions;
 
 public:
     explicit AddInCaller(const ScDocument& rDoc)
-        : AggImplInheritanceHelper1(rDoc.GetFormatTable())
+        : AggImplInheritanceHelper2(rDoc.GetFormatTable())
+        , mpDoc(&rDoc)
         , maOptions(rDoc.GetDocOptions())
     {
+    }
+
+    void detach()
+    {
+        SolarMutexGuard aGuard;
+        mpDoc = nullptr;
+        SetNumberFormatter(nullptr);
+    }
+
+    // XDocumentPropertiesSupplier
+    uno::Reference<document::XDocumentProperties> getDocumentProperties() override
+    {
+        SolarMutexGuard aGuard;
+        if (!mpDoc)
+            return {};
+        if (const ScDocShell* pShell = mpDoc->GetDocumentShell())
+        {
+            const uno::Reference<document::XDocumentPropertiesSupplier> xDPS(
+                pShell->GetBaseModel(), uno::UNO_QUERY);
+            if (xDPS.is())
+                return xDPS->getDocumentProperties();
+        }
+        return {};
     }
 
     // XPropertySet
@@ -1652,9 +1681,9 @@ void ScUnoAddInCall::ExecuteCall()
 
         ExecuteCallWithArgs(aRealArgs);
 
-        // Detach the formatter of the document, as the add-in may keep the caller.
+        // Detach the document and formatter, as the add-in may keep the caller.
         if (xCaller.is())
-            xCaller->SetNumberFormatter(nullptr);
+            xCaller->detach();
     }
     else
         ExecuteCallWithArgs( aArgs );

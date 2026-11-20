@@ -28,14 +28,30 @@ namespace co::pythoncompute
  *  This bounds many tiny requests too. */
 constexpr sal_Int64 kRequestOverheadBytes = 1024;
 
-/** Return the volatile for rCell, sCode, and aData: cached, or pending with a queued request.
+/** security.python_compute.session, as the kit exports it in COOL_PYTHON_COMPUTE_SESSION. */
+enum class SessionConfig
+{
+    Isolated,
+    Document, ///< documents whose PythonSharedSession property is true
+};
+
+/** Read the session mode from COOL_PYTHON_COMPUTE_SESSION. */
+SessionConfig sessionConfig();
+
+/** Return the volatile for rCell, sCode, and aData (cached, or pending with a queued request).
+ *  When bShared is true, mark the request shared and allow claiming finished results.
  *  Caller must hold no lock other than SolarMutex. */
 rtl::Reference<PythonComputeVolatileResult>
 startCompute(const css::table::CellAddress& rCell, std::u16string_view sCode,
-             const cpo::uno::Sequence<cpo::uno::Any>& aData);
+             const cpo::uno::Sequence<cpo::uno::Any>& aData, bool bShared);
 
 /** Mark pVol's cache entry to rerun on the next recalc when nSheet < 0 or matches its sheet. */
 void invalidateForHardRecalc(const PythonComputeVolatileResult* pVol, sal_Int16 nSheet);
+
+/** Claim xVol from the preceding startCompute() call. Return true and mark Rerun if xVol is
+ *  an Ok shared result already claimed by its cell. Other claims do nothing.
+ *  Caller must hold no lock other than SolarMutex. */
+bool claimResult(const rtl::Reference<PythonComputeVolatileResult>& xVol);
 } // namespace co::pythoncompute
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

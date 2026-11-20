@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include <string>
+#include <string_view>
 
 /// =PY() is brokered only with --enable-python-compute and never on mobile.
 #if defined(ENABLE_PYTHON_COMPUTE) && ENABLE_PYTHON_COMPUTE && !MOBILEAPP
@@ -43,9 +43,13 @@ void ensureWakeup();
 /// background save process.
 void drain(Document& doc);
 
-/// Finish the AddIn request for a document-level pythoncomputeresult: body. Unknown or late
-/// ids and invalid bodies are logged and dropped.
-void completeFromJson(const std::string& json);
+/// Finish the AddIn request for a document-level pythoncomputeresult: body, logging and
+/// dropping unknown, late, or invalid replies. Triggers one =PY() recalculation if the
+/// service lost the shared session.
+void completeFromJson(Document& doc, std::string_view json);
+
+/// Mark Ok shared results in the AddIn to rerun, then recalculate only =PY() cells.
+void sessionReset(Document& doc);
 } // namespace pythoncompute
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

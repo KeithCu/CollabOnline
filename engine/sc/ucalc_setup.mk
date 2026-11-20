@@ -109,6 +109,7 @@ $(eval $(call gb_CppunitTest_use_ure,sc_ucalc$(1)))
 $(eval $(call gb_CppunitTest_use_vcl,sc_ucalc$(1)))
 
 $(eval $(call gb_CppunitTest_use_components,sc_ucalc$(1),\
+    $(call gb_Helper_optional,PYTHON_COMPUTE,comphelper/util/comphelp) \
     configmgr/source/configmgr \
     framework/util/fwk \
     i18npool/util/i18npool \

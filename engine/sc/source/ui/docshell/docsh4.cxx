@@ -519,6 +519,24 @@ void ScDocShell::Execute( SfxRequest& rReq )
             rReq.Done();
             break;
         }
+#if HAVE_FEATURE_PYTHON_COMPUTE
+        case FID_RESET_PYTHON_SESSION:
+        {
+            // Recalculate only Python add-in cells (and their dependents), not the whole document.
+            if (!m_pDocument->IsInDocShellRecalc())
+            {
+                ScDocShellRecalcGuard aGuard(*m_pDocument);
+                m_pDocument->SetAddInCellsDirty(
+                    u"org.collaboraoffice.sheet.addin.PythonComputeFunctions");
+                // Pass bSetAllDirty=false to recalculate only the newly dirtied cells and
+                // their dependents.
+                m_pDocument->CalcFormulaTree(false, false, false);
+                UpdateAfterRecalc(GetBestViewShell());
+            }
+            rReq.Done();
+            break;
+        }
+#endif
         case FID_CALCULATE_SHEET:
         {
             const SfxInt32Item* pTabItem = rReq.GetArg<SfxInt32Item>(FID_CALCULATE_SHEET);

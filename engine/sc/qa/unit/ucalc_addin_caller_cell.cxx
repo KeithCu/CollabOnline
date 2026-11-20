@@ -20,8 +20,12 @@
 #include <scopetools.hxx>
 #include <simpleformulacalc.hxx>
 
+#include <com/sun/star/beans/PropertyAttribute.hpp>
+#include <com/sun/star/beans/XPropertyContainer.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
 #include <com/sun/star/container/XSet.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <com/sun/star/lang/Locale.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
 #include <com/sun/star/lang/XServiceName.hpp>
@@ -302,11 +306,14 @@ public:
     {
         ++mnInvokeCount;
         maLastArgs = rArgs;
+        if (maOnInvoke)
+            maOnInvoke(rArgs);
         return cpo::uno::Any(42.0);
     }
 
     sal_Int32 mnInvokeCount = 0;
     cpo::uno::Sequence<cpo::uno::Any> maLastArgs;
+    std::function<void(const cpo::uno::Sequence<cpo::uno::Any>&)> maOnInvoke;
 };
 
 void assertCellAddress(const char* pContext, sal_Int16 nSheet, sal_Int32 nCol, sal_Int32 nRow,
@@ -557,6 +564,95 @@ CPPUNIT_TEST_FIXTURE(TestAddInCallerCellRecalc, testCallerCellHiddenArgOrderWith
         ASSERT_DOUBLES_EQUAL_MESSAGE(pCase, 10.0, fVar0);
         CPPUNIT_ASSERT_EQUAL_MESSAGE(pCase, u"two"_ustr, aVar1);
     }
+}
+
+// The hidden caller argument should expose the document's properties during the add-in call,
+// detach once the call returns, and return empty properties without a document shell.
+CPPUNIT_TEST_FIXTURE(TestAddInCallerCellRecalc, testCallerSuppliesDocumentProperties)
+{
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+
+    cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xDocSupplier(
+        m_xDocShell->SfxObjectShell::GetModel(), cpo::uno::UNO_QUERY_THROW);
+    xDocSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
+        u"TestAddInProp"_ustr, css::beans::PropertyAttribute::REMOVABLE, cpo::uno::Any(true));
+
+    ScopedTestCallerCellAddIn aAddIn;
+    ScUnoAddInCollection* pColl = ScGlobal::GetAddInCollection();
+    const OUString aVolFuncName
+        = TestCallerCellAddIn::SERVICE_NAME + "." + TestCallerCellAddIn::VOL_FUNC_NAME;
+    auto* pFuncData = const_cast<ScUnoAddInFuncData*>(pColl->GetFuncData(aVolFuncName, true));
+    CPPUNIT_ASSERT(pFuncData);
+
+    rtl::Reference<RecordingIdlMethod> xMethod(new RecordingIdlMethod);
+    pFuncData->SetFunction(xMethod, cpo::uno::Any());
+    pFuncData->SetArguments(0, nullptr);
+    pFuncData->SetCallerPos(0);
+    pFuncData->SetCallerCellPos(-1);
+
+    cpo::uno::Reference<css::beans::XPropertySet> xRetainedCaller;
+    bool bSawSupplier = false;
+    bool bSawProp = false;
+    xMethod->maOnInvoke = [&xRetainedCaller, &bSawSupplier,
+                           &bSawProp](const cpo::uno::Sequence<cpo::uno::Any>& rArgs) {
+        if (rArgs.getLength() != 1 || !(rArgs[0] >>= xRetainedCaller) || !xRetainedCaller.is())
+            return;
+        const cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+            xRetainedCaller, cpo::uno::UNO_QUERY);
+        if (!xSupplier.is())
+            return;
+        bSawSupplier = true;
+        const cpo::uno::Reference<css::document::XDocumentProperties> xProps
+            = xSupplier->getDocumentProperties();
+        if (!xProps.is())
+            return;
+        const cpo::uno::Reference<css::beans::XPropertySet> xUser(
+            xProps->getUserDefinedProperties(), cpo::uno::UNO_QUERY);
+        if (!xUser.is())
+            return;
+        bool bVal = false;
+        if (xUser->getPropertyValue(u"TestAddInProp"_ustr) >>= bVal)
+            bSawProp = bVal;
+    };
+
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=TESTVOL()"_ustr);
+    ASSERT_DOUBLES_EQUAL(42.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xMethod->mnInvokeCount);
+    CPPUNIT_ASSERT(bSawSupplier);
+    CPPUNIT_ASSERT(bSawProp);
+
+    // After the call returns, a retained caller reference should be detached from the document.
+    const cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xRetainedSupplier(
+        xRetainedCaller, cpo::uno::UNO_QUERY);
+    CPPUNIT_ASSERT(xRetainedSupplier.is());
+    CPPUNIT_ASSERT(!xRetainedSupplier->getDocumentProperties().is());
+
+    // Calling through ScFunctionAccess (no document shell) should return empty properties.
+    bool bNoShellSupplier = false;
+    bool bNoShellPropsPresent = true;
+    xMethod->maOnInvoke = [&bNoShellSupplier,
+                           &bNoShellPropsPresent](const cpo::uno::Sequence<cpo::uno::Any>& rArgs) {
+        cpo::uno::Reference<css::beans::XPropertySet> xCaller;
+        if (rArgs.getLength() != 1 || !(rArgs[0] >>= xCaller) || !xCaller.is())
+            return;
+        const cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+            xCaller, cpo::uno::UNO_QUERY);
+        if (!xSupplier.is())
+            return;
+        bNoShellSupplier = true;
+        bNoShellPropsPresent = xSupplier->getDocumentProperties().is();
+    };
+    rtl::Reference<ScFunctionAccess> xFuncAccess(new ScFunctionAccess);
+    const cpo::uno::Any aFuncResult = xFuncAccess->callFunction(u"TESTVOL"_ustr, {});
+    double fFuncResult = 0.0;
+    CPPUNIT_ASSERT(aFuncResult >>= fFuncResult);
+    ASSERT_DOUBLES_EQUAL(42.0, fFuncResult);
+    CPPUNIT_ASSERT(bNoShellSupplier);
+    CPPUNIT_ASSERT(!bNoShellPropsPresent);
+
+    xMethod->maOnInvoke = {};
 }
 
 // Hard recalc volatile notification

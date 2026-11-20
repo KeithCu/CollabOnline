@@ -1498,6 +1498,37 @@ renamefile <filename=<newFilename>>
 
     This command updates the file name on the server, ensuring proper encoding for special characters in the filename.
 
+resetpythonsession
+
+    Reset Python Session (spreadsheets): drops the document's shared =PY() namespace on the
+    Python compute service, after the requests already sent, and then runs only the document's
+    =PY() / =PYTHON() formula cells again: they are marked dirty and recalculated, not Hard
+    Recalculate, so an unrelated formula is not recalculated (a cell in the retry window of a
+    transient error sends again after its window; =PY() calls inside LET or LAMBDA run again with
+    their cell, and those in conditional formats and validation at their next evaluation). A
+    shared request sent before the cells are marked, and not answered by then, runs once more
+    after its result. Any argument gives
+    error: cmd=resetpythonsession kind=syntax. Otherwise, in this order: a read-only view gets
+    error: cmd=resetpythonsession kind=readonly, and a server built without Python compute
+    error: cmd=resetpythonsession kind=unsupported. If the document has no shared session
+    (security.python_compute.session), and no shared request waits to start one, the client
+    gets error: cmd=resetpythonsession kind=nosession; a reset that waited behind shared requests
+    gets it later, if none of them could start. If the url's path does not end in
+    /execute, its host is not in the allowed host list, or http::Session cannot parse it,
+    there is no reset endpoint: error: cmd=resetpythonsession kind=unsupported. If a reset is
+    already waiting: error: cmd=resetpythonsession kind=busy. If the document is closing, the
+    reply is error: cmd=resetpythonsession kind=failed, which may not arrive before the
+    connection closes; this check happens after busy. A reset still waiting when the document
+    starts closing gets no reply. A successful reset sends no frame: the client sees the cells
+    recalculate. If the service does not confirm the reset (any reply but HTTP 200 with
+    {"status":"ok"}, 404 included), the client gets
+    error: cmd=resetpythonsession kind=failed and nothing is calculated again.
+
+    The server tells the document's views pythonsessionactive: once it has a shared session
+    (the first shared request made one); the page shows Reset Python Session at this message,
+    so a document that never gets a shared session keeps it hidden. The browser asks the user to
+    confirm before sending this command.
+
 a11ystate <enableA11y>
 
     The a11ystate protocol is used to enable or disable accessibility (A11y) support in the UI.
@@ -1900,6 +1931,11 @@ error: cmd=<command> kind=<kind> [code=<error_code>] [params=1,2,3,...,N]
 
     <code> (when provided) further specifies the error as forwarded from
     Collabora Office
+
+pythonsessionactive:
+
+    The document has a shared =PY() session: the client offers Reset Python Session (see
+    resetpythonsession). Sent to every view when the session starts and to each view that joins.
 
 close: <reason>
 
