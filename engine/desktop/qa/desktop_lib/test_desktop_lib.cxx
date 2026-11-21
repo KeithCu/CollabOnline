@@ -391,6 +391,7 @@ public:
     void testForkedChildSendsOnlyItsOwnMessages();
     void testForkedChildDropsQueuedDialogMessages();
     void testForkedChildDropsPostedWork();
+    void testCellFormulaErrorNotification();
     void testPaintedAreaOutlivesTheLastView();
     void testVectorDeltaPushCoalescing();
     void testPresentationDrawnFromVectorsWhileAViewIs();
@@ -594,6 +595,7 @@ public:
     CPPUNIT_TEST(testForkedChildSendsOnlyItsOwnMessages);
     CPPUNIT_TEST(testForkedChildDropsQueuedDialogMessages);
     CPPUNIT_TEST(testForkedChildDropsPostedWork);
+    CPPUNIT_TEST(testCellFormulaErrorNotification);
     CPPUNIT_TEST(testPaintedAreaOutlivesTheLastView);
     CPPUNIT_TEST(testVectorDeltaPushCoalescing);
     CPPUNIT_TEST(testPresentationDrawnFromVectorsWhileAViewIs);
@@ -3725,6 +3727,183 @@ void DesktopKitTest::testForkedChildDropsPostedWork()
 
     // And the work posted before the fork can still be removed.
     Application::RemoveUserEvent(pPostedBeforeFork);
+}
+
+void DesktopKitTest::testCellFormulaErrorNotification()
+{
+    // Take the states of the error in A2 and of the empty A3 as Calc sends them.
+    COKitDocumentImpl* pDocument = loadDoc("empty.ods");
+    pDocument->initializeForRendering("{}");
+    std::vector<std::tuple<int, std::string>> aViewNotifs;
+    pDocument->registerCallback(callbackCompressionTest, &aViewNotifs);
+
+    uno::Reference<sheet::XSpreadsheetDocument> xDocument(mxComponent, uno::UNO_QUERY_THROW);
+    uno::Reference<container::XIndexAccess> xSheets(xDocument->getSheets(), uno::UNO_QUERY_THROW);
+    uno::Reference<sheet::XSpreadsheet> xSheet(xSheets->getByIndex(0), uno::UNO_QUERY_THROW);
+    uno::Reference<table::XCell> xCell = xSheet->getCellByPosition(0, 1);
+    xCell->setFormula(u"=1/0"_ustr);
+    // This interprets the cell, so a move to it finds its error.
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(532), xCell->getError());
+    Scheduler::ProcessEventsToIdle();
+
+    const auto readJson = [](const std::string& rPayload) {
+        std::stringstream aStream(rPayload);
+        boost::property_tree::ptree aTree;
+        boost::property_tree::read_json(aStream, aTree);
+        return aTree;
+    };
+    // Moves the cursor and returns the one error state the move sent; a name=value state is not
+    // JSON, so only a state that starts an object is read.
+    const auto moveTo = [pDocument, &aViewNotifs, &readJson](const char* pArguments) {
+        aViewNotifs.clear();
+        pDocument->postUnoCommand(".uno:GoToCell", pArguments, false);
+        Scheduler::ProcessEventsToIdle();
+        std::vector<OString> aStates;
+        for (const auto& [nType, rPayload] : aViewNotifs)
+        {
+            if (nType == int(COKitCallbackType::STATE_CHANGED) && rPayload.starts_with('{')
+                && readJson(rPayload).get("commandName", std::string()) == "CellFormulaError")
+                aStates.emplace_back(rPayload);
+        }
+        CPPUNIT_ASSERT_EQUAL(size_t(1), aStates.size());
+        return aStates.front();
+    };
+    const OString aError
+        = moveTo("{ \"ToPoint\": { \"type\": \"string\", \"value\": \"A2\" } }");
+    const OString aNone
+        = moveTo("{ \"ToPoint\": { \"type\": \"string\", \"value\": \"A3\" } }");
+    CPPUNIT_ASSERT(aError != aNone);
+    pDocument->registerCallback(nullptr, nullptr);
+
+    // Builds the error state of A2 as Calc writes it, with another description.
+    const auto cellFormulaError = [](std::string_view aDescription) {
+        tools::JsonWriter aJson;
+        aJson.put("commandName", "CellFormulaError");
+        {
+            auto aState = aJson.startNode("state");
+            aJson.put("error", "#DIV/0!");
+            aJson.put("errorCode", 532);
+            aJson.put("errorDescription", aDescription);
+        }
+        return aJson.finishAndGetAsOString();
+    };
+    // With the description Calc sent, the built state is the one Calc sent, so the built states
+    // below start as Calc's do.
+    const std::string aDescription
+        = readJson(std::string(aError)).get<std::string>("state.errorDescription");
+    CPPUNIT_ASSERT_EQUAL(aError, cellFormulaError(aDescription));
+
+    // Two errors with the same text before the first '='.
+    const OString aError1 = cellFormulaError("r = f(1) " + aDescription);
+    const OString aError2 = cellFormulaError("r = f(2) " + aDescription);
+
+    using Callbacks = std::vector<std::pair<COKitCallbackType, OString>>;
+    // Queues the callbacks, in one flush or in one each, and checks what is sent.
+    const auto checkSent = [pDocument](const std::string& rWhat, bool bOneFlush,
+                                   const Callbacks& rQueued, const Callbacks& rExpected) {
+        std::vector<std::tuple<int, std::string>> aNotifs;
+        std::unique_ptr<CallbackFlushHandler> pHandler(
+            new CallbackFlushHandler(pDocument, callbackCompressionTest, &aNotifs));
+        pHandler->setViewId(KitHelper::getCurrentView());
+        for (const auto& [eType, rPayload] : rQueued)
+        {
+            pHandler->queue(eType, rPayload);
+            if (!bOneFlush)
+                Scheduler::ProcessEventsToIdle();
+        }
+        Scheduler::ProcessEventsToIdle();
+
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(rWhat, rExpected.size(), aNotifs.size());
+        for (size_t i = 0; i < rExpected.size(); ++i)
+        {
+            CPPUNIT_ASSERT_EQUAL_MESSAGE(rWhat, int(rExpected[i].first), std::get<0>(aNotifs[i]));
+            CPPUNIT_ASSERT_EQUAL_MESSAGE(rWhat, rExpected[i].second,
+                                         OString(std::get<1>(aNotifs[i])));
+        }
+    };
+    const auto state = [](const OString& rPayload) {
+        return std::make_pair(COKitCallbackType::STATE_CHANGED, rPayload);
+    };
+    const auto formula = [](const OString& rPayload) {
+        return std::make_pair(COKitCallbackType::CELL_FORMULA, rPayload);
+    };
+
+    // Each error state of a flush of its own is sent, also when an earlier one had the same text
+    // before a '=', or is the same.
+    {
+        const Callbacks aQueued{ state(aError1), state(aNone), state(aError1) };
+        checkSent("error, none, same error", false, aQueued, aQueued);
+    }
+    {
+        const Callbacks aQueued{ state(aError1), state(aNone), state(aError2), state(aNone) };
+        checkSent("error, none, other error, none", false, aQueued, aQueued);
+    }
+    {
+        const Callbacks aQueued{ state(aError), formula("=1/0"_ostr), state(aError),
+                                 formula("=2/0"_ostr), state(aError) };
+        checkSent("same error of other cells", false, aQueued, aQueued);
+    }
+
+    // One flush carries the last error state, after the cell formula.
+    checkSent("same error after a formula, one flush", true,
+              { state(aError), formula("=2/0"_ostr), state(aError) },
+              { formula("=2/0"_ostr), state(aError) });
+    checkSent("error, none, other error, one flush", true,
+              { state(aError1), state(aNone), state(aError2) }, { state(aError2) });
+    checkSent("error, none, one flush", true, { state(aError1), state(aNone) }, { state(aNone) });
+
+    // Builds a JSON state of another command.
+    const auto jsonState = [](std::string_view aCommand, std::string_view aState) {
+        tools::JsonWriter aJson;
+        aJson.put("commandName", aCommand);
+        aJson.put("state", aState);
+        return aJson.finishAndGetAsOString();
+    };
+    // Another JSON state is one whole value too, and one equal to the last is not sent again.
+    const OString aPlain = jsonState("PageLinks", "");
+    const OString aLinks = jsonState("PageLinks", "a=1");
+    {
+        const Callbacks aQueued{ state(aPlain), state(aError), state(aPlain) };
+        checkSent("JSON state around an error", false, aQueued, aQueued);
+    }
+    {
+        const Callbacks aQueued{ state(aLinks), state(jsonState("PageLinks", "b=1")),
+                                 state(aLinks) };
+        checkSent("JSON state, other, same", false, aQueued, aQueued);
+    }
+    {
+        const Callbacks aQueued{ state(aLinks), state(jsonState("PageLinks", "a=2")) };
+        checkSent("two JSON states, one flush", true, aQueued, aQueued);
+    }
+    // Passes without this change; guards the plain-JSON dedupe.
+    checkSent("same JSON state", false, { state(aLinks), state(aLinks) }, { state(aLinks) });
+
+    // The error state is told by the commandName read from its JSON: with another key order it is
+    // still the error state, so only the last one of a flush is sent.
+    {
+        tools::JsonWriter aJson;
+        aJson.put("state", "");
+        aJson.put("commandName", "CellFormulaError");
+        const OString aNoneReordered = aJson.finishAndGetAsOString();
+        checkSent("error, none in another key order, one flush", true,
+                  { state(aError1), state(aNoneReordered) }, { state(aNoneReordered) });
+    }
+    // A command whose name only starts the same is another state, which an error state does not
+    // replace.
+    {
+        const Callbacks aQueued{ state(jsonState("CellFormulaErrorDismiss", "")), state(aError1) };
+        checkSent("other command before an error, one flush", true, aQueued, aQueued);
+    }
+
+    // Passes without this change; guards the name=value and plain-JSON dedupe: a name=value state,
+    // also one whose value is JSON, and a cell formula with the text of an error state are sent
+    // once.
+    for (const auto& rCallback :
+         { state(".uno:Bold=true"_ostr), state("headerfooterboundary={ \"page\": \"1\" }"_ostr),
+           formula(aError) })
+    {
+        checkSent("same callback", false, { rCallback, rCallback }, { rCallback });
+    }
 }
 
 void DesktopKitTest::testPaintedAreaOutlivesTheLastView()

@@ -17,6 +17,7 @@
 #include <cpo/uno/Sequence.hxx>
 #include <o3tl/safeint.hxx>
 #include <orcus/json_parser.hpp>
+#include <rtl/character.hxx>
 #include <rtl/textcvt.h>
 #include <rtl/ustring.hxx>
 #include <sal/log.hxx>
@@ -49,6 +50,21 @@ cpo::uno::Any co::pythoncompute::makeFormulaErrorAny(FormulaError e)
 
 namespace
 {
+/// The longest reason or traceback of a reply that is kept, in UTF-16 code units.
+constexpr std::size_t kMaxDetailChars = 8 * 1024;
+
+/** aText, or its first kMaxDetailChars code units without a split surrogate pair and an
+    ellipsis after them when it is longer. */
+OUString capDetail(std::u16string_view aText)
+{
+    if (aText.size() <= kMaxDetailChars)
+        return OUString(aText);
+    std::size_t nKeep = kMaxDetailChars;
+    if (rtl::isHighSurrogate(aText[nKeep - 1]))
+        --nKeep;
+    return OUString::Concat(aText.substr(0, nKeep)) + u"\u2026";
+}
+
 /** Detect 1×N or N×1 nested sequences and flatten to a 1D JSON array. */
 template <typename T>
 bool tryFlattenRowOrCol(const cpo::uno::Sequence<cpo::uno::Sequence<T>>& aGrid,
@@ -342,6 +358,7 @@ enum class ReplyMember
     Id,
     Status,
     Error,
+    Traceback,
     Transient,
     SessionReset,
     Images,
@@ -356,6 +373,8 @@ ReplyMember replyMemberOf(std::string_view sKey)
         return ReplyMember::Status;
     if (sKey == "error")
         return ReplyMember::Error;
+    if (sKey == "traceback")
+        return ReplyMember::Traceback;
     if (sKey == "transient")
         return ReplyMember::Transient;
     if (sKey == "session_reset")
@@ -370,6 +389,7 @@ ReplyMember replyMemberOf(std::string_view sKey)
 // Parse a reply in one pass, keeping the first "images" entry's raw data_b64 bytes.
 // Validate strict UTF-8, member types, depth, and no objects or 3D lists in result.
 // Keep reading after violations to capture a later "id".
+// Skip a traceback that is not a string, without marking the reply bad.
 class ReplyHandler final : public orcus::json_handler
 {
 public:
@@ -383,8 +403,9 @@ public:
 
     void begin_object()
     {
-        // Only the reply itself, objects inside images, and unknown members may be objects.
-        if (mnDepth > 0 && meMember != ReplyMember::Other
+        // Only the reply itself, objects inside images, unknown members and a traceback, which is
+        // not kept then, may be objects.
+        if (mnDepth > 0 && meMember != ReplyMember::Other && meMember != ReplyMember::Traceback
             && (meMember != ReplyMember::Images || mnDepth == 1))
             markBad();
         imageEntry();
@@ -411,7 +432,8 @@ public:
             mbHasImage = false;
             moImageData.reset();
         }
-        else if (mnDepth == 1 && meMember != ReplyMember::Other)
+        else if (mnDepth == 1 && meMember != ReplyMember::Other
+                 && meMember != ReplyMember::Traceback)
             markBad();
         imageEntry();
         enter();
@@ -432,7 +454,12 @@ public:
         if (!isStrictUtf8(sKey))
             markBad();
         if (mnDepth == 1)
+        {
             meMember = replyMemberOf(sKey);
+            // A repeated traceback member replaces the earlier one.
+            if (meMember == ReplyMember::Traceback)
+                maTraceback.clear();
+        }
         mbImageDataNext = mbInFirstImage && mnDepth == 3 && meMember == ReplyMember::Images
                           && sKey == "data_b64";
         if (mbImageDataNext)
@@ -478,6 +505,8 @@ public:
     bool isBad() const { return mbBad; }
     const OUString& getStatus() const { return maStatus; }
     const OUString& getError() const { return maError; }
+    /** The traceback member, or empty when it is missing or not a string. */
+    const OUString& getTraceback() const { return maTraceback; }
     bool isTransient() const { return mbTransient; }
     bool isSessionReset() const { return mbSessionReset; }
     bool hasImage() const { return mbHasImage; }
@@ -514,6 +543,10 @@ private:
             case ReplyMember::Error:
                 if (!(aValue >>= maError))
                     markBad();
+                break;
+            case ReplyMember::Traceback:
+                // Optional text: a traceback that is not a string is not kept.
+                aValue >>= maTraceback;
                 break;
             case ReplyMember::Transient:
                 if (!(aValue >>= mbTransient))
@@ -560,6 +593,7 @@ private:
     OUString& mrId;
     OUString maStatus;
     OUString maError;
+    OUString maTraceback;
     std::optional<cpo::uno::Any> moResult;
     std::optional<std::string> moImageData;
     std::vector<std::vector<cpo::uno::Any>> maStack; // the result's open arrays, innermost last
@@ -854,9 +888,11 @@ co::pythoncompute::jsonResultToAny(std::string_view jsonUtf8,
         if (aReply.getStatus() == u"error")
         {
             if (!aReply.getError().isEmpty())
-                aRes.sError = aReply.getError();
+                aRes.sError = capDetail(aReply.getError());
             else
                 aRes.sError = u"Python compute error"_ustr;
+            // Optional: coolwsd's own errors carry none.
+            aRes.sTraceback = capDetail(aReply.getTraceback());
             aRes.aValue = makeFormulaErrorAny(FormulaError::NoValue);
             // Retry errors the reply marks transient.
             // Errors from user code are not marked transient and stay final.

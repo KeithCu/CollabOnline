@@ -53,7 +53,11 @@ struct ReplyResult
 {
     ResultKind eKind = ResultKind::ServiceError;
     cpo::uno::Any aValue;
+    /// Why the result failed: the reply's error text, or the AddIn's own reason; empty for a
+    /// success. An error text from the reply is cut to 8192 UTF-16 code units and an ellipsis.
     OUString sError;
+    /// The reply's string "traceback", cut like sError; empty unless the reply failed with one.
+    OUString sTraceback;
     /// Top-level string "id", or empty if none. Kept on a parse error or exception.
     OUString sId;
     /// True when the service reported "session_reset": true (lost or evicted namespace).

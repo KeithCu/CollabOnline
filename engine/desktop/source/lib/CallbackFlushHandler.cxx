@@ -164,6 +164,29 @@ static bool lcl_isViewCallbackType(const COKitCallbackType type)
     }
 }
 
+/// Whether the state is JSON. Such a state is one value; a '=' in its text ends no name. A
+/// name=value state starts with its name, so only a JSON object starts with '{'.
+static bool isJsonState(std::string_view aPayload) { return aPayload.starts_with('{'); }
+
+/// Whether the state is the error of the Calc cursor cell, or that it has none: a JSON state
+/// whose commandName is CellFormulaError.
+static bool isCellFormulaError(std::string_view aPayload)
+{
+    if (!isJsonState(aPayload))
+        return false;
+    try
+    {
+        std::stringstream aStream{ std::string(aPayload) };
+        boost::property_tree::ptree aTree;
+        boost::property_tree::read_json(aStream, aTree);
+        return aTree.get<std::string>("commandName", "") == "CellFormulaError";
+    }
+    catch (const boost::property_tree::ptree_error&)
+    {
+        return false;
+    }
+}
+
 static bool isUpdatedType(COKitCallbackType type)
 {
     switch (type)
@@ -655,6 +678,9 @@ void CallbackFlushHandler::queue(const COKitCallbackType type, CallbackData& aCa
         resetUpdatedTypePerViewId(type, aCallbackData.getViewId());
     }
 
+    const bool bCellFormulaError = type == COKitCallbackType::STATE_CHANGED
+                                   && isCellFormulaError(aCallbackData.getPayload());
+
     // drop duplicate callbacks for the listed types
     switch (type)
     {
@@ -696,7 +722,9 @@ void CallbackFlushHandler::queue(const COKitCallbackType type, CallbackData& aCa
         {
             const auto pos = std::find(m_queue1.rbegin(), m_queue1.rend(), type);
             auto pos2 = toQueue2(pos);
-            if (pos != m_queue1.rend() && pos2->getPayload() == aCallbackData.getPayload())
+            if (pos != m_queue1.rend() && pos2->getPayload() == aCallbackData.getPayload()
+                // This one moves behind the cell formula queued since, see below.
+                && !bCellFormulaError)
             {
                 SAL_INFO("kit", "Skipping queue duplicate [" << type << + "]: [" << aCallbackData.getPayload() << "].");
                 return;
@@ -821,6 +849,19 @@ void CallbackFlushHandler::queue(const COKitCallbackType type, CallbackData& aCa
             // Ex. ".uno:PageStatus=Slide 20 of 83" overwrites any previous PageStatus.
             case COKitCallbackType::STATE_CHANGED:
             {
+                // The client drops the error it holds on a cell formula, so only the last one is
+                // kept, after it.
+                if (bCellFormulaError)
+                {
+                    removeAll(type, [] (const CallbackData& elemData) {
+                            return isCellFormulaError(elemData.getPayload());
+                        }
+                    );
+                    break;
+                }
+                if (isJsonState(aCallbackData.getPayload()))
+                    break;
+
                 // Compare the state name=value and overwrite earlier entries with same name.
                 const auto pos = aCallbackData.getPayload().indexOf('=');
                 if (pos != -1)
@@ -1298,7 +1339,7 @@ void CallbackFlushHandler::invoke()
         {
             sal_Int32 idx;
             // key-value pairs
-            if (type == COKitCallbackType::STATE_CHANGED &&
+            if (type == COKitCallbackType::STATE_CHANGED && !isJsonState(payload) &&
                 (idx = payload.indexOf('=')) != -1)
             {
                 OString key = payload.copy(0, idx);
@@ -1327,8 +1368,11 @@ void CallbackFlushHandler::invoke()
                 const auto stateIt = m_states.find(type);
                 if (stateIt != m_states.end())
                 {
-                    // If the state didn't change, it's safe to ignore.
-                    if (stateIt->second == payload)
+                    // If the state didn't change, it's safe to ignore; but the client drops the
+                    // error of the cursor cell on a cell formula, so that one is sent again.
+                    if (stateIt->second == payload
+                        && !(type == COKitCallbackType::STATE_CHANGED
+                             && isCellFormulaError(payload)))
                     {
                         SAL_INFO("kit", "Skipping duplicate [" << type << "]: [" << payload << "].");
                         continue;

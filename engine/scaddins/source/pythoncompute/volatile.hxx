@@ -16,7 +16,9 @@
 #include <com/sun/star/sheet/ResultEvent.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
 #include <com/sun/star/table/CellAddress.hpp>
+#include <org/collaboraoffice/sheet/VolatileResultDetail.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultClaim.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultDetail.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultHardRecalc.hpp>
 #include <cppuhelper/implbase.hxx>
 #include <sal/types.h>
@@ -25,12 +27,14 @@
 
 namespace co::pythoncompute
 {
-/** Async formula result: interim Busy error (#BUSY!), then modified() with the final Any. */
+/** Async formula result: interim Busy error (#BUSY!), then modified() with the final Any. A
+    failed result also carries why it failed (XVolatileResultDetail). */
 class PythonComputeVolatileResult final
     : public cppu::WeakImplHelper<css::sheet::XVolatileResult,
                                   org::collaboraoffice::sheet::XVolatileResultHardRecalc,
                                   css::lang::XServiceInfo,
-                                  org::collaboraoffice::sheet::XVolatileResultClaim>
+                                  org::collaboraoffice::sheet::XVolatileResultClaim,
+                                  org::collaboraoffice::sheet::XVolatileResultDetail>
 {
 public:
     explicit PythonComputeVolatileResult(std::string sCacheKey);
@@ -38,13 +42,18 @@ public:
 
     const std::string& cacheKey() const { return m_sCacheKey; }
 
-    void finish(const cpo::uno::Any& aValue);
-    /** Reopen a finished volatile to Busy without notifying listeners synchronously.
-     *  Return the new generation for deferred notification. */
+    /** Sets the final value and tells the listeners. rDetail is why an error result failed (the
+        reason the reply, coolwsd or this AddIn gave, and the traceback of a failed reply as its
+        Details); empty for a success. Its Output is empty: stdout is not kept. */
+    void finish(const cpo::uno::Any& aValue,
+                const org::collaboraoffice::sheet::VolatileResultDetail& rDetail = {});
+    /** Reopen a finished volatile to Busy, with no detail, without notifying listeners
+     *  synchronously. Return the new generation for deferred notification. */
     sal_uInt64 reopenForRerun();
-    /** Set a reused volatile to aValue without notifying listeners synchronously.
-     *  Return the new generation for deferred notification. */
-    sal_uInt64 finishDeferred(const cpo::uno::Any& aValue);
+    /** Set a reused volatile to aValue and rDetail (as in finish()) without notifying listeners
+     *  synchronously. Return the new generation for deferred notification. */
+    sal_uInt64 finishDeferred(const cpo::uno::Any& aValue,
+                              const org::collaboraoffice::sheet::VolatileResultDetail& rDetail);
     /** Notify listeners with the current value only if generation still matches nGeneration. */
     void notifyIfGeneration(sal_uInt64 nGeneration);
 
@@ -65,6 +74,11 @@ public:
     // XVolatileResultClaim
     bool claim(const css::table::CellAddress& rCell) override;
 
+    // XVolatileResultDetail
+    /** Why a finished result failed. Empty while the result is pending, until the listeners are
+        told the result of a rerun, and when it succeeded; the Blocked error carries none. */
+    virtual org::collaboraoffice::sheet::VolatileResultDetail getDetail() override;
+
 private:
     void notifyListeners(const cpo::uno::Any& aValue);
 
@@ -73,6 +87,9 @@ private:
     cpo::uno::Any m_aCurrent;
     sal_uInt64 m_nGeneration = 0;
     bool m_bFinished = false;
+    /// reopenForRerun() or finishDeferred() left the listeners untold of the current value
+    bool m_bNotifyDeferred = false;
+    org::collaboraoffice::sheet::VolatileResultDetail m_aDetail;
 };
 
 } // namespace co::pythoncompute

@@ -223,13 +223,21 @@ DeferredNotify* queueDeferredNotifySlot(BridgeState& s, const VolRef& xVol)
     return &s.aDeferredNotify.back();
 }
 
-void finishQuietly(const VolRef& xVol, const cpo::uno::Any& rValue)
+/** A detail with the reason rReason and the details rDetails, and no output. */
+org::collaboraoffice::sheet::VolatileResultDetail makeDetail(const OUString& rReason,
+                                                             const OUString& rDetails = OUString())
+{
+    return { rReason, rDetails, OUString() };
+}
+
+void finishQuietly(const VolRef& xVol, const cpo::uno::Any& rValue,
+                   const org::collaboraoffice::sheet::VolatileResultDetail& rDetail = {})
 {
     if (!xVol.is())
         return;
     try
     {
-        xVol->finish(rValue);
+        xVol->finish(rValue, rDetail);
     }
     catch (...)
     {
@@ -313,25 +321,26 @@ void wake(BridgeState& s)
     }
 }
 
-// Create or reuse a volatile finished with rValue and cache it as eState. Defer listener
-// notification on a reused hard-recalc or shared-session rerun xReuseVol to avoid re-entering
-// Calc during interpret.
+// Create or reuse a volatile finished with rValue and rDetail and cache it as eState. Defer
+// listener notification on a reused hard-recalc or shared-session rerun xReuseVol to avoid
+// re-entering Calc during interpret.
 VolRef finishedResult(BridgeState& s, const std::string& cacheKey, sal_Int16 nSheet,
                       const VolRef& xReuseVol, const cpo::uno::Any& rValue,
-                      CacheEntry::State eState, bool bShared = false)
+                      CacheEntry::State eState, bool bShared = false,
+                      const org::collaboraoffice::sheet::VolatileResultDetail& rDetail = {})
 {
     VolRef xVol = xReuseVol;
     if (xVol.is())
     {
         DeferredNotify* pSlot = queueDeferredNotifySlot(s, xVol);
-        const sal_uInt64 nGen = xVol->finishDeferred(rValue);
+        const sal_uInt64 nGen = xVol->finishDeferred(rValue, rDetail);
         if (pSlot)
             pSlot->nGeneration = nGen;
     }
     else
     {
         xVol = new PythonComputeVolatileResult(cacheKey);
-        xVol->finish(rValue); // no listener yet: cannot re-enter
+        xVol->finish(rValue, rDetail); // no listener yet: cannot re-enter
         pruneCache(s);
     }
     CacheEntry& e = s.aCache[cacheKey];
@@ -546,7 +555,7 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_complete(const char* jsonUtf8,
         markCacheEntry(s, cacheKey,
                        aReply.eKind == ResultKind::TransientError ? CacheEntry::State::Error
                                                                   : CacheEntry::State::Ok);
-        finishQuietly(xVol, aReply.aValue);
+        finishQuietly(xVol, aReply.aValue, makeDetail(aReply.sError, aReply.sTraceback));
         wake(s); // the result freed hand-off room for waiting requests
         return 1;
     }
@@ -564,7 +573,8 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_complete(const char* jsonUtf8,
         }
         if (xVol.is())
         {
-            finishQuietly(xVol, makeFormulaErrorAny(FormulaError::NotAvailable));
+            finishQuietly(xVol, makeFormulaErrorAny(FormulaError::NotAvailable),
+                          makeDetail(u"Python compute result handling failed"_ustr));
             wake(s);
             return 1;
         }
@@ -709,9 +719,12 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
     {
         SAL_INFO("scaddins.pythoncompute",
                  "startCompute: request " << nBytes << " bytes over max_payload_bytes");
+        const OUString sWhy = "Request of " + OUString::number(nBytes)
+                              + " bytes is over max_payload_bytes ("
+                              + OUString::number(s.nMaxPayloadBytes) + ")";
         return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
                               makeFormulaErrorAny(FormulaError::NoValue), CacheEntry::State::Error,
-                              bShared);
+                              bShared, makeDetail(sWhy));
     }
 
     const sal_Int64 nHeldBytes = nBytes + kRequestOverheadBytes;
@@ -720,9 +733,12 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
     {
         SAL_WARN("scaddins.pythoncompute", "startCompute: " << s.nHeldBytes
                                                << " request bytes held; refused");
+        const OUString sWhy = "Pending =PY() requests hold " + OUString::number(s.nHeldBytes)
+                              + " bytes; this one would pass the limit of "
+                              + OUString::number(nHeldCap) + "; retried later";
         return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
                               makeFormulaErrorAny(FormulaError::NotAvailable),
-                              CacheEntry::State::Error, bShared);
+                              CacheEntry::State::Error, bShared, makeDetail(sWhy));
     }
 
     const bool bReusing = xReuseVol.is();

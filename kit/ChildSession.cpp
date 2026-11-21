@@ -7655,9 +7655,18 @@ void ChildSession::rememberEventsForInactiveUser(const COKitCallbackType type,
     {
         std::string name;
         std::string value;
+        static constexpr char kCellFormulaError[] = "CellFormulaError";
         if (payload.find("\".uno:TextEditLocked\"") != std::string::npos)
         {
             rememberTextEditLockedForInactiveUser(payload);
+        }
+        else if (Poco::JSON::Object::Ptr root;
+                 payload.starts_with('{') && JsonUtil::parseJSON(payload, root) &&
+                 root->optValue<std::string>("commandName", std::string()) == kCellFormulaError)
+        {
+            // The last error state of the cursor cell replaces the one before, also when it is
+            // empty. Its text can hold a '=', which does not end a name here.
+            _stateRecorder.recordState(kCellFormulaError, payload);
         }
         else if (COOLProtocol::parseNameValuePair(payload, name, value, '='))
         {

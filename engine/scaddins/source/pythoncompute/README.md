@@ -30,10 +30,10 @@ off, on desktop, mobile, or an Online built without `--enable-python-compute`) t
 coolwsd POSTs each request as `multipart/form-data` with the parts `meta` (JSON: the request
 `id` and `timeout_ms`, from `timeout_secs`), `code` (the raw UTF-8 source) and, with a second
 argument, `data` (JSON). The reply is a JSON object with `status` and `result` or
-`error`, and optionally `images[]`, whose entries hold `format` and `data_b64`; the AddIn ignores
-`format` and detects the format from the decoded bytes. `max_payload_bytes` caps the request (the
-bytes of `code` and `data`) and the result. The compute service of WriterAgent 0.8.79 or later
-accepts this POST and sends `images[]` with `data_b64`.
+`error`, the latter with an optional `traceback`, and optionally `images[]`, whose entries hold
+`format` and `data_b64`; the AddIn ignores `format` and detects the format from the decoded bytes.
+`max_payload_bytes` caps the request (the bytes of `code` and `data`) and the result. The compute
+service of WriterAgent 0.8.79 or later accepts this POST and sends `images[]` with `data_b64`.
 
 The AddIn hands the kit the id, code and data JSON as separate byte ranges
 (`pythoncompute_request`), and whether the call asks for the shared session. The kit sends one
@@ -173,7 +173,21 @@ That also bounds coolwsd's per-document queue (behind its 8 in-flight POSTs). Ba
 memory: past 64 × `max_payload_bytes`, at least 1 GiB, of pending requests (`kHeldPayloads`), a
 new request is `#N/A` (transient); the only pending request is never refused.
 
-**Errors:** Failures finish as formula errors. Detail text is for logs only.
+**Errors:** Failures finish as formula errors. The reason a reply carries (the service's error,
+coolwsd's transport or timeout reason, or the AddIn's parse failure), or the AddIn's own reason for
+a request it refuses, stays on the volatile as the `Reason` of its
+`XVolatileResultDetail::getDetail()`, with the traceback of a failed reply beside it as the
+`Details`; each is cut to 8192 UTF-16 code units and an ellipsis when the reply is read, the Blocked
+error carries none, and the `Output` is empty. Calc keeps the reason and the traceback with the
+error the call gave, and shows them only while the cell shows that error: the reason's first line,
+without control or bidi control characters, trimmed and cut to 512 code units, is the cell's error
+description in Online, and the status bar shows it after the error, as in
+`#VALUE!: ZeroDivisionError: division by zero`. Online's error help also shows the traceback, when
+the reply had one, without those characters but line feeds and tabs. A cell whose formula sheet
+protection hides shows neither the reason nor the traceback. Of several failed calls in one
+formula, the cell keeps the reason of the last one whose error it shows; IFERROR and IFNA drop the
+reasons of the calls in the argument they replace, but a call in a LET binding keeps its reason
+when the body absorbs it.
 
 | Failure | Cell |
 |---------|------|

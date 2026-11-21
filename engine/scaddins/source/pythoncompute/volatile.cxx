@@ -46,7 +46,15 @@ bool PythonComputeVolatileResult::claim(const table::CellAddress&)
     }
 }
 
-void PythonComputeVolatileResult::finish(const cpo::uno::Any& aValue)
+// Until the listeners are told, Calc's listener still holds the value before the rerun, which
+// this detail does not belong to.
+org::collaboraoffice::sheet::VolatileResultDetail PythonComputeVolatileResult::getDetail()
+{
+    return m_bNotifyDeferred ? org::collaboraoffice::sheet::VolatileResultDetail() : m_aDetail;
+}
+
+void PythonComputeVolatileResult::finish(
+    const cpo::uno::Any& aValue, const org::collaboraoffice::sheet::VolatileResultDetail& rDetail)
 {
     // Listener and result state are SolarMutex-only. Callers already hold it; the guard
     // keeps ScAddInListener::modified -> TrackFormulas safe if one ever does not.
@@ -57,6 +65,8 @@ void PythonComputeVolatileResult::finish(const cpo::uno::Any& aValue)
         return;
     }
     m_bFinished = true;
+    m_bNotifyDeferred = false;
+    m_aDetail = rDetail;
     m_aCurrent = aValue;
     ++m_nGeneration;
 
@@ -69,14 +79,19 @@ sal_uInt64 PythonComputeVolatileResult::reopenForRerun()
 {
     SolarMutexGuard aGuard;
     m_bFinished = false;
+    m_bNotifyDeferred = true;
+    m_aDetail = org::collaboraoffice::sheet::VolatileResultDetail();
     m_aCurrent = makeFormulaErrorAny(FormulaError::Busy);
     return ++m_nGeneration;
 }
 
-sal_uInt64 PythonComputeVolatileResult::finishDeferred(const cpo::uno::Any& aValue)
+sal_uInt64 PythonComputeVolatileResult::finishDeferred(
+    const cpo::uno::Any& aValue, const org::collaboraoffice::sheet::VolatileResultDetail& rDetail)
 {
     SolarMutexGuard aGuard;
     m_bFinished = true;
+    m_bNotifyDeferred = true;
+    m_aDetail = rDetail;
     m_aCurrent = aValue;
     return ++m_nGeneration;
 }
@@ -86,6 +101,7 @@ void PythonComputeVolatileResult::notifyIfGeneration(sal_uInt64 nGeneration)
     SolarMutexGuard aGuard;
     if (m_nGeneration != nGeneration)
         return;
+    m_bNotifyDeferred = false;
     notifyListeners(m_aCurrent);
 }
 

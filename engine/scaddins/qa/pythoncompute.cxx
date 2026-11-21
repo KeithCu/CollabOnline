@@ -27,7 +27,9 @@
 #include <com/sun/star/table/CellAddress.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultHardRecalc.hpp>
 #include <org/collaboraoffice/sheet/addin/XPythonComputeFunctions.hpp>
+#include <org/collaboraoffice/sheet/VolatileResultDetail.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultClaim.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultDetail.hpp>
 #include <cpo/uno/Reference.hxx>
 #include <cpo/uno/TypeClass.hpp>
 #include <cpo/uno/XInterface.hpp>
@@ -265,13 +267,17 @@ std::string okReply(const OUString& sId, const OUString& sResult)
     return aWriter.finishAndGetAsStdString();
 }
 
-// Build an error reply for sId with error text sError and an optional transient flag.
-std::string errorReply(std::string_view sId, std::string_view sError, bool bTransient = false)
+// Build an error reply for sId with error text sError, an optional transient flag, and the
+// traceback sTraceback unless it is empty.
+std::string errorReply(std::string_view sId, std::string_view sError, bool bTransient = false,
+                       std::string_view sTraceback = {})
 {
     tools::JsonWriter aWriter;
     aWriter.put("id", sId);
     aWriter.put("status", "error");
     aWriter.put("error", sError);
+    if (!sTraceback.empty())
+        aWriter.put("traceback", sTraceback);
     if (bTransient)
         aWriter.put("transient", true);
     return aWriter.finishAndGetAsStdString();
@@ -320,6 +326,27 @@ template <typename F> std::string okReplyWith(F fillResult)
     }
     return aWriter.finishAndGetAsStdString();
 }
+
+// Build a reply to request sId whose other fields fillRest writes.
+template <typename F> std::string replyWith(const OUString& sId, F fillRest)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", sId);
+    fillRest(aWriter);
+    return aWriter.finishAndGetAsStdString();
+}
+
+// Get the reason, details and output xVol reports through XVolatileResultDetail.
+org::collaboraoffice::sheet::VolatileResultDetail
+detailOf(const uno::Reference<sheet::XVolatileResult>& xVol)
+{
+    const uno::Reference<org::collaboraoffice::sheet::XVolatileResultDetail> xDetail(
+        xVol, uno::UNO_QUERY_THROW);
+    return xDetail->getDetail();
+}
+
+// Convert request id sId to the UTF-8 form the string_view reply helpers take.
+OString utf8(std::u16string_view sId) { return OUStringToOString(sId, RTL_TEXTENCODING_UTF8); }
 
 // Get the numeric value at (nRow, nCol) of rGrid.
 double gridNumber(const cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>>& rGrid,
@@ -771,6 +798,8 @@ CPPUNIT_TEST_FIXTURE(Test, test_oversizeRequestIsValueError)
     CPPUNIT_ASSERT(xLis->last() >>= f);
     CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(f));
     CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+    // The cell can say why: the AddIn refused the request.
+    CPPUNIT_ASSERT(!detailOf(xVol).Reason.isEmpty());
 
     // Transient: a cap raised later (the kit installs after a load-time recalc) lets it go.
     pythoncompute_set_max_payload_bytes(2 * kOversizeRequestBytes);
@@ -820,6 +849,8 @@ CPPUNIT_TEST_FIXTURE(Test, test_heldBytesBackstopFailsTransient)
     xOver->addResultListener(xLis);
     CPPUNIT_ASSERT_EQUAL(cpo::uno::TypeClass_VOID, xLis->last().getValueTypeClass()); // #N/A
     CPPUNIT_ASSERT_EQUAL(64, pythoncompute_queued_count_for_tests());
+    // The #N/A says why, so Calc can show it.
+    CPPUNIT_ASSERT(!detailOf(xOver).Reason.isEmpty());
 
     // One result frees room: the retry is queued.
     const OUString sOne = takeLastEmit().id; // hands off 16, last of them
@@ -1751,9 +1782,54 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonErrorReplyKind)
     ReplyResult aRes = jsonResultToAny(errorReply("1", "boom"));
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, aRes.eKind);
     CPPUNIT_ASSERT_EQUAL(u"boom"_ustr, aRes.sError);
+    CPPUNIT_ASSERT(aRes.sTraceback.isEmpty());
     double fErr = 0.0;
     CPPUNIT_ASSERT(aRes.aValue >>= fErr);
     CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fErr));
+
+    // An error reply's traceback, kept only when it is a string.
+    aRes = jsonResultToAny(errorReply("1", "boom", false, "tb\nline"));
+    CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, aRes.eKind);
+    CPPUNIT_ASSERT_EQUAL(u"boom"_ustr, aRes.sError);
+    CPPUNIT_ASSERT_EQUAL(u"tb\nline"_ustr, aRes.sTraceback);
+    // A traceback that is an array.
+    const std::string aArray = replyWith(u"1"_ustr, [](tools::JsonWriter& rWriter) {
+        rWriter.put("status", "error");
+        rWriter.put("error", "boom");
+        auto aTraceback = rWriter.startArray("traceback");
+        rWriter.putSimpleValue(u"tb"_ustr);
+    });
+    aRes = jsonResultToAny(aArray);
+    CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, aRes.eKind);
+    // The reply is not bad, so its reason is kept.
+    CPPUNIT_ASSERT_EQUAL(u"boom"_ustr, aRes.sError);
+    CPPUNIT_ASSERT(aRes.sTraceback.isEmpty());
+    // A traceback that is an object, after one that is a string: the later member replaces the
+    // earlier one, and the reply is not bad.
+    const std::string aObject = replyWith(u"1"_ustr, [](tools::JsonWriter& rWriter) {
+        rWriter.put("status", "error");
+        rWriter.put("error", "boom");
+        rWriter.put("traceback", "tb");
+        auto aTraceback = rWriter.startNode("traceback");
+        rWriter.put("frame", "f");
+    });
+    aRes = jsonResultToAny(aObject);
+    CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, aRes.eKind);
+    CPPUNIT_ASSERT_EQUAL(u"boom"_ustr, aRes.sError);
+    CPPUNIT_ASSERT(aRes.sTraceback.isEmpty());
+    // A success keeps no reason, and a parse failure, here "ok" without a result, no traceback.
+    aRes = jsonResultToAny(okReply(u"1"_ustr, 1.0));
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, aRes.eKind);
+    CPPUNIT_ASSERT(aRes.sError.isEmpty());
+    CPPUNIT_ASSERT(aRes.sTraceback.isEmpty());
+    const std::string aNoResult = replyWith(u"1"_ustr, [](tools::JsonWriter& rWriter) {
+        rWriter.put("status", "ok");
+        rWriter.put("traceback", "tb");
+    });
+    aRes = jsonResultToAny(aNoResult);
+    CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, aRes.eKind);
+    CPPUNIT_ASSERT(!aRes.sError.isEmpty());
+    CPPUNIT_ASSERT(aRes.sTraceback.isEmpty());
 
     // A disabled reply marked transient should be retried like any transient error and show
     // #VALUE!.
@@ -2084,7 +2160,6 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonEmptyRowBesideRowIsServiceError)
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(aEmptyThenRow).eKind);
 }
 
-// Shared session and session reset
 // Call getPy() and return the resulting volatile.
 uno::Reference<sheet::XVolatileResult>
 callPy(const cpo::uno::Reference<org::collaboraoffice::sheet::addin::XPythonComputeFunctions>& xPy,
@@ -2112,6 +2187,87 @@ evalPy(const cpo::uno::Reference<org::collaboraoffice::sheet::addin::XPythonComp
         return callPy(xPy, sCode, aData, xCaller, aCell);
     return xVol;
 }
+
+// Volatile error detail
+
+// The reason a reply gives for an error should stay on the volatile. A pending result and a
+// success should carry none, and no result should carry output.
+CPPUNIT_TEST_FIXTURE(Test, test_errorDetailOnVolatile)
+{
+    const uno::Reference<sheet::XVolatileResult> xErr = callPy(mxPy, u"result = 1/0"_ustr);
+    CPPUNIT_ASSERT(detailOf(xErr).Reason.isEmpty());
+    rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
+    xErr->addResultListener(xLis);
+    CPPUNIT_ASSERT_EQUAL(1, completeStr(errorReply(utf8(takeEmittedId()),
+                                                   "ZeroDivisionError: division by zero")));
+    double fErr = 0.0;
+    CPPUNIT_ASSERT(xLis->last() >>= fErr);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fErr));
+    CPPUNIT_ASSERT_EQUAL(u"ZeroDivisionError: division by zero"_ustr, detailOf(xErr).Reason);
+    CPPUNIT_ASSERT(detailOf(xErr).Output.isEmpty());
+    xErr->removeResultListener(xLis);
+    // The same arguments give the same object, with the same reason.
+    CPPUNIT_ASSERT_EQUAL(xErr.get(), callPy(mxPy, u"result = 1/0"_ustr).get());
+    CPPUNIT_ASSERT_EQUAL(u"ZeroDivisionError: division by zero"_ustr, detailOf(xErr).Reason);
+
+    const uno::Reference<sheet::XVolatileResult> xOk = callPy(mxPy, u"result = 1"_ustr);
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(takeEmittedId(), 1));
+    CPPUNIT_ASSERT(detailOf(xOk).Reason.isEmpty());
+
+    // coolwsd's own reason for a transient failure, and the AddIn's for a reply it cannot use.
+    const uno::Reference<sheet::XVolatileResult> xTransient = callPy(mxPy, u"result = 2"_ustr);
+    CPPUNIT_ASSERT_EQUAL(1, completeTransient(takeEmittedId(), u"Request timeout"_ustr));
+    CPPUNIT_ASSERT_EQUAL(u"Request timeout"_ustr, detailOf(xTransient).Reason);
+    // An "ok" reply without a result.
+    const uno::Reference<sheet::XVolatileResult> xMissing = callPy(mxPy, u"result = 3"_ustr);
+    const std::string aMissing = replyWith(takeEmittedId(), [](tools::JsonWriter& rWriter) {
+        rWriter.put("status", "ok");
+    });
+    CPPUNIT_ASSERT_EQUAL(1, completeStr(aMissing));
+    CPPUNIT_ASSERT(!detailOf(xMissing).Reason.isEmpty());
+
+    // The traceback of a failed reply is the details beside the reason; a success keeps none.
+    const uno::Reference<sheet::XVolatileResult> xTrace = callPy(mxPy, u"result = 4"_ustr);
+    CPPUNIT_ASSERT_EQUAL(1, completeStr(errorReply(utf8(takeEmittedId()), "ValueError: bad", false,
+                                                   "Traceback\nValueError: bad")));
+    CPPUNIT_ASSERT_EQUAL(u"ValueError: bad"_ustr, detailOf(xTrace).Reason);
+    CPPUNIT_ASSERT_EQUAL(u"Traceback\nValueError: bad"_ustr, detailOf(xTrace).Details);
+    const uno::Reference<sheet::XVolatileResult> xPrinted = callPy(mxPy, u"result = 6"_ustr);
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(takeEmittedId(), 6));
+    CPPUNIT_ASSERT(detailOf(xPrinted).Reason.isEmpty());
+    CPPUNIT_ASSERT(detailOf(xPrinted).Details.isEmpty());
+}
+
+// The reason and traceback of a reply should each be cut to 8192 UTF-16 code units and an
+// ellipsis, never inside a surrogate pair.
+CPPUNIT_TEST_FIXTURE(Test, test_errorDetailCapped)
+{
+    // A reason and a traceback over the cap reach the volatile cut, 8192 units and the ellipsis.
+    const std::string aLong(9000, 'x');
+    const uno::Reference<sheet::XVolatileResult> xVol = callPy(mxPy, u"result = 7"_ustr);
+    CPPUNIT_ASSERT_EQUAL(1, completeStr(errorReply(utf8(takeEmittedId()), aLong, false, aLong)));
+    const OUString aCut(RepeatedUChar('x', 8192) + u"\u2026");
+    CPPUNIT_ASSERT_EQUAL(aCut, detailOf(xVol).Reason);
+    CPPUNIT_ASSERT_EQUAL(aCut, detailOf(xVol).Details);
+
+    using co::pythoncompute::jsonResultToAny;
+    // A reason and a traceback of exactly 8192 units are kept whole, with no ellipsis.
+    const std::string aExact(8192, 'x');
+    ReplyResult aRes = jsonResultToAny(errorReply("1", aExact, false, aExact));
+    CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, aRes.eKind);
+    CPPUNIT_ASSERT_EQUAL(OUString::fromUtf8(aExact), aRes.sError);
+    CPPUNIT_ASSERT_EQUAL(OUString::fromUtf8(aExact), aRes.sTraceback);
+
+    // U+1F600 at code units 8191 and 8192 is left out whole.
+    const std::string aPair = std::string(8191, 'x') + "\xF0\x9F\x98\x80" + std::string(10, 'x');
+    aRes = jsonResultToAny(errorReply("1", aPair, false, aPair));
+    CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, aRes.eKind);
+    const OUString aPairCut(RepeatedUChar('x', 8191) + u"\u2026");
+    CPPUNIT_ASSERT_EQUAL(aPairCut, aRes.sError);
+    CPPUNIT_ASSERT_EQUAL(aPairCut, aRes.sTraceback);
+}
+
+// Shared session and session reset
 
 // In a shared session, a cell should accept its finished result once, then rerun in the
 // same result object on its next recalculation and notify #BUSY! when drained.
@@ -2176,15 +2332,18 @@ CPPUNIT_TEST_FIXTURE(Test, test_sharedSessionRerunOfError)
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xFirst->addResultListener(xLis);
 
-    CPPUNIT_ASSERT_EQUAL(
-        1, completeStr(errorReply(OUStringToOString(sId, RTL_TEXTENCODING_UTF8), "NameError")));
+    CPPUNIT_ASSERT_EQUAL(1, completeStr(errorReply(utf8(sId), "NameError", false, "tb")));
     // Listener sees initial value on attach plus the error (count 2).
     CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xLis->count());
+    CPPUNIT_ASSERT_EQUAL(u"NameError"_ustr, detailOf(xFirst).Reason);
+    CPPUNIT_ASSERT_EQUAL(u"tb"_ustr, detailOf(xFirst).Details);
 
     // First evaluation claims the error. The next recalculation should queue one rerun.
     CPPUNIT_ASSERT_EQUAL(xFirst.get(), evalPy(mxPy, 0, u"result=x"_ustr, {}, mxShared).get());
     CPPUNIT_ASSERT_EQUAL(xFirst.get(), evalPy(mxPy, 0, u"result=x"_ustr, {}, mxShared).get());
     CPPUNIT_ASSERT_EQUAL(1, pythoncompute_queued_count_for_tests());
+    CPPUNIT_ASSERT(detailOf(xFirst).Reason.isEmpty());
+    CPPUNIT_ASSERT(detailOf(xFirst).Details.isEmpty());
     // Draining should notify the listener with #BUSY!.
     takeEmittedId();
     CPPUNIT_ASSERT_EQUAL(sal_Int32(3), xLis->count());
@@ -2193,7 +2352,8 @@ CPPUNIT_TEST_FIXTURE(Test, test_sharedSessionRerunOfError)
 }
 
 // A shared-session rerun exceeding the payload cap should finish as an error without
-// sending a request and notify the listener once at the next drain.
+// sending a request and notify the listener once at the next drain. Its reason should be given
+// from then on, with the error it belongs to, not with the value the listener still holds.
 CPPUNIT_TEST_FIXTURE(Test, test_sharedSessionRerunOverCapFinishesAtDrain)
 {
     setKitSession("document");
@@ -2217,6 +2377,8 @@ CPPUNIT_TEST_FIXTURE(Test, test_sharedSessionRerunOverCapFinishesAtDrain)
     // Next recalculation should fail locally without queueing a request.
     CPPUNIT_ASSERT_EQUAL(xFirst.get(), evalPy(mxPy, 0, u"result=x"_ustr, {}, mxShared).get());
     CPPUNIT_ASSERT(!isPendingNow(xFirst));
+    CPPUNIT_ASSERT(detailOf(xFirst).Reason.isEmpty());
+    CPPUNIT_ASSERT(detailOf(xFirst).Details.isEmpty());
     CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
     CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xLis->count());
     // Wakeup should fire once even with an empty outbox.
@@ -2226,6 +2388,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_sharedSessionRerunOverCapFinishesAtDrain)
     CPPUNIT_ASSERT_EQUAL(sal_Int32(3), xLis->count());
     CPPUNIT_ASSERT(!xLis->last().has<OUString>());
     CPPUNIT_ASSERT(!isBusy(xLis->last()));
+    CPPUNIT_ASSERT(!detailOf(xFirst).Reason.isEmpty());
     takeLastEmit();
     CPPUNIT_ASSERT_EQUAL(sal_Int32(3), xLis->count());
     xFirst->removeResultListener(xLis);

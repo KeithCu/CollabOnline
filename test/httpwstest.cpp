@@ -28,6 +28,7 @@
 
 #include <Common.hpp>
 #include <Protocol.hpp>
+#include <common/JsonUtil.hpp>
 
 #include <lokassert.hpp>
 #include <helpers.hpp>
@@ -54,6 +55,7 @@ class HTTPWSTest : public CPPUNIT_NS::TestFixture
     CPPUNIT_TEST(testViewInfoMsg);
     CPPUNIT_TEST(testUndoConflict);
     CPPUNIT_TEST(testTextEditTakenOverWhileInactive);
+    CPPUNIT_TEST(testCellFormulaErrorClearedWhileInactive);
 
     CPPUNIT_TEST_SUITE_END();
 
@@ -64,6 +66,7 @@ class HTTPWSTest : public CPPUNIT_NS::TestFixture
     void testViewInfoMsg();
     void testUndoConflict();
     void testTextEditTakenOverWhileInactive();
+    void testCellFormulaErrorClearedWhileInactive();
 
 public:
     HTTPWSTest()
@@ -559,6 +562,86 @@ void HTTPWSTest::testTextEditTakenOverWhileInactive()
                   ->getObject("state");
         LOK_ASSERT_EQUAL(viewId1, object->getValue<int>("viewId"));
         LOK_ASSERT_EQUAL_STR("takenover", object->getValue<std::string>("reason"));
+
+        socket1->asyncShutdown();
+        socket0->asyncShutdown();
+
+        LOK_ASSERT_MESSAGE("Expected successful disconnection of the WebSocket 1",
+                           socket1->waitForDisconnection(5s));
+        LOK_ASSERT_MESSAGE("Expected successful disconnection of the WebSocket 0",
+                           socket0->waitForDisconnection(5s));
+    }
+    catch (const Poco::Exception& exception)
+    {
+        LOK_ASSERT_FAIL(exception.displayText());
+    }
+}
+
+void HTTPWSTest::testCellFormulaErrorClearedWhileInactive()
+{
+    // A user whose cursor is on a cell with an error goes away, and another view gives the cell a
+    // value. Once back, the user is sent the empty error state, which hides the error help.
+    const std::string testname = "testCellFormulaErrorClearedWhileInactive-";
+    std::string documentPath;
+    std::string documentURL;
+    getDocumentPathAndURL("empty.ods", documentPath, documentURL, testname);
+
+    try
+    {
+        std::shared_ptr<http::WebSocketSession> socket0
+            = loadDocAndGetSession(_socketPoll, _uri, documentURL, testname + "0 ");
+        std::shared_ptr<http::WebSocketSession> socket1
+            = loadDocAndGetSession(_socketPoll, _uri, documentURL, testname + "1 ");
+
+        const std::string goToCell
+            = R"(uno .uno:GoToCell {"ToPoint":{"type":"string","value":"A1"}})";
+        // The state of the next CellFormulaError message, read from its JSON: an error (an object)
+        // if wantError, else the empty state. A state of the other kind is skipped.
+        const auto waitForErrorState = [](const std::shared_ptr<http::WebSocketSession>& socket,
+                                          const std::string& name, bool wantError) {
+            Poco::Dynamic::Var found;
+            SocketProcessor(name, socket, [&](const std::string& message) {
+                Poco::JSON::Object::Ptr root;
+                if (message.starts_with("statechanged:") && JsonUtil::parseJSON(message, root)
+                    && root->optValue<std::string>("commandName", std::string())
+                           == "CellFormulaError"
+                    && root->isObject("state") == wantError)
+                {
+                    found = root->get("state");
+                    return false; // stop polling
+                }
+                return true;
+            });
+            return found;
+        };
+
+        // The first view shows the error of A1, which is interpreted on request, as the test
+        // paints nothing.
+        sendTextFrame(socket0, goToCell, testname + "0 ");
+        sendTextFrame(socket0,
+                      R"(uno .uno:EnterString {"StringName":{"type":"string","value":"=1/0"}})",
+                      testname + "0 ");
+        sendTextFrame(socket0, "uno .uno:Calculate", testname + "0 ");
+        const Poco::Dynamic::Var error = waitForErrorState(socket0, testname + "0 ", true);
+        LOK_ASSERT_MESSAGE("Expected the error of the cell", !error.isEmpty());
+        LOK_ASSERT_EQUAL_STR(
+            "#DIV/0!",
+            error.extract<Poco::JSON::Object::Ptr>()->getValue<std::string>("error"));
+
+        // The first user goes away, and the second view replaces the formula.
+        sendTextFrame(socket0, "userinactive", testname + "0 ");
+        sendTextFrame(socket1, goToCell, testname + "1 ");
+        sendTextFrame(socket1,
+                      R"(uno .uno:EnterString {"StringName":{"type":"string","value":"42"}})",
+                      testname + "1 ");
+        const std::string response = getResponseString(socket1, "cellformula: 42", testname + "1 ");
+        LOK_ASSERT_MESSAGE("Expected the second view to change the cell", !response.empty());
+
+        // The first user comes back and is sent the state that clears the error.
+        sendTextFrame(socket0, "useractive", testname + "0 ");
+        const Poco::Dynamic::Var cleared = waitForErrorState(socket0, testname + "0 ", false);
+        LOK_ASSERT_MESSAGE("Expected no error once active again", !cleared.isEmpty());
+        LOK_ASSERT_EQUAL_STR("", cleared.toString());
 
         socket1->asyncShutdown();
         socket0->asyncShutdown();

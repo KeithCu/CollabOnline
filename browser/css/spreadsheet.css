@@ -345,6 +345,17 @@ body.qt-app .spreadsheet-cursor:not(.bucket-cursor) {
 	white-space: nowrap;
 	font-size: 0.8rem;
 	color: var(--color-text-dark);
+	max-width: calc(100vw - 16px);
+	max-height: calc(100vh - 16px);
+	overflow: auto;
+}
+.formula-error-menu-above {
+	top: auto;
+	bottom: 100%;
+}
+.formula-error-menu-left {
+	left: auto;
+	right: 0;
 }
 .formula-error-menu-header {
 	padding: 6px 10px;
@@ -356,6 +367,22 @@ body.qt-app .spreadsheet-cursor:not(.bucket-cursor) {
 	color: #b33a3a;
 	font-family: monospace;
 	font-size: 0.75rem;
+}
+.formula-error-menu-description {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+.formula-error-menu-details {
+	margin: 0;
+	padding: 0 10px 6px;
+	font-family: monospace;
+	font-size: 0.75rem;
+	white-space: pre;
+	max-height: 12em;
+	max-width: 40em;
+	overflow: auto;
+	user-select: text;
+	cursor: text;
 }
 .formula-error-menu-separator {
 	height: 1px;

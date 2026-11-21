@@ -13,6 +13,7 @@ interface FormulaErrorInfo {
 	error: string; // e.g. "#DIV/0!"
 	errorCode: number; // e.g. 532
 	errorDescription: string; // e.g. "Error: Division by zero"
+	details?: string; // the details of a failed add-in call, such as a traceback
 }
 
 class FormulaErrorHelpSection extends HTMLObjectSection {
@@ -58,6 +59,9 @@ class FormulaErrorHelpSection extends HTMLObjectSection {
 
 		const menu = document.createElement('div');
 		menu.className = 'formula-error-menu';
+		// A click inside the menu, as on its scrollbar or at the end of a text
+		// selection, keeps it open; its items close it themselves.
+		menu.onclick = (e: MouseEvent) => e.stopPropagation();
 
 		// Error description header
 		const header = document.createElement('div');
@@ -67,10 +71,18 @@ class FormulaErrorHelpSection extends HTMLObjectSection {
 		errorLabel.textContent = this.errorInfo.error;
 		header.appendChild(errorLabel);
 		const desc = document.createElement('span');
+		desc.className = 'formula-error-menu-description';
 		desc.textContent =
 			' ' + (this.errorInfo.errorDescription || this.errorInfo.error);
 		header.appendChild(desc);
 		menu.appendChild(header);
+
+		if (this.errorInfo.details) {
+			const details = document.createElement('pre');
+			details.className = 'formula-error-menu-details';
+			details.textContent = this.errorInfo.details;
+			menu.appendChild(details);
+		}
 
 		const sep = document.createElement('div');
 		sep.className = 'formula-error-menu-separator';
@@ -122,6 +134,27 @@ class FormulaErrorHelpSection extends HTMLObjectSection {
 		objectDiv.appendChild(menu);
 		this.menuDiv = menu;
 
+		// A menu that does not fit below or right of the button opens above or
+		// left of it when there is more room there, and is cut to the room on
+		// that side, 8 px from the window edge, scrolling inside. The width is
+		// fitted first, as a narrower menu wraps its text and grows taller.
+		const button = objectDiv.getBoundingClientRect();
+		const roomBelow = window.innerHeight - button.bottom;
+		const roomRight = window.innerWidth - button.left;
+		if (menu.getBoundingClientRect().right > window.innerWidth) {
+			const left = button.right > roomRight;
+			if (left) menu.classList.add('formula-error-menu-left');
+			const room = left ? button.right : roomRight;
+			menu.style.maxWidth = `${Math.max(0, room - 8)}px`;
+			menu.style.minWidth = '0';
+		}
+		if (menu.getBoundingClientRect().bottom > window.innerHeight) {
+			const above = button.top > roomBelow;
+			if (above) menu.classList.add('formula-error-menu-above');
+			const room = above ? button.top : roomBelow;
+			menu.style.maxHeight = `${Math.max(0, room - 8)}px`;
+		}
+
 		// Close menu when clicking outside
 		const closeHandler = (ev: MouseEvent) => {
 			if (!objectDiv.contains(ev.target as Node)) {
@@ -158,10 +191,30 @@ class FormulaErrorHelpSection extends HTMLObjectSection {
 		}
 	}
 
+	// Whether this button is at documentPosition and shows errorInfo.
+	private shows(
+		documentPosition: cool.SimplePoint,
+		errorInfo: FormulaErrorInfo,
+	): boolean {
+		return (
+			this.position[0] === Math.round(documentPosition.pX) &&
+			this.position[1] === Math.round(documentPosition.pY) &&
+			this.errorInfo.error === errorInfo.error &&
+			this.errorInfo.errorDescription === errorInfo.errorDescription &&
+			this.errorInfo.details === errorInfo.details
+		);
+	}
+
 	public static show(
 		documentPosition: cool.SimplePoint,
 		errorInfo: FormulaErrorInfo,
 	): void {
+		// The same error sent again for the cell, as a recalculation does,
+		// keeps the shown button and a menu open on it.
+		const shown = app.sectionContainer.getSectionWithName(
+			app.CSections.FormulaErrorHelpButton.name,
+		) as FormulaErrorHelpSection | null;
+		if (shown && shown.shows(documentPosition, errorInfo)) return;
 		FormulaErrorHelpSection.hide();
 		const section = new FormulaErrorHelpSection(documentPosition, errorInfo);
 		app.sectionContainer.addSection(section);

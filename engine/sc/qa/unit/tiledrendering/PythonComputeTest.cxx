@@ -26,6 +26,9 @@
 
 #include <bridge.h>
 #include <comphelper/servicehelper.hxx>
+#include <sfx2/bindings.hxx>
+#include <sfx2/viewfrm.hxx>
+#include <svl/stritem.hxx>
 #include <tools/color.hxx>
 #include <tools/json_writer.hxx>
 #include <vcl/BitmapReadAccess.hxx>
@@ -36,7 +39,10 @@
 #include <docsh.hxx>
 #include <document.hxx>
 #include <docuno.hxx>
+#include <formulacell.hxx>
+#include <sc.hrc>
 #include <sctestviewcallback.hxx>
+#include <tabvwsh.hxx>
 #include <viewdata.hxx>
 
 using namespace com::sun::star;
@@ -251,6 +257,80 @@ CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonResetSessionCommandRerunsPy
     CPPUNIT_ASSERT_EQUAL(1, nEmits);
     // Draining the rerun should mark A1 #BUSY!.
     CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, rDoc.GetString(aA1));
+}
+
+namespace
+{
+// Moves the cursor of rView from B1 to rPos and returns the error state the view is sent.
+boost::property_tree::ptree selectCell(ScTabViewShell& rView, ScTestViewCallback& rCallback,
+                                       const ScAddress& rPos)
+{
+    rView.SetCursor(1, 0);
+    Scheduler::ProcessEventsToIdle();
+    rCallback.m_aStateChanges.erase("CellFormulaError");
+    rView.SetCursor(rPos.Col(), rPos.Row());
+    Scheduler::ProcessEventsToIdle();
+    const auto it = rCallback.m_aStateChanges.find("CellFormulaError");
+    CPPUNIT_ASSERT(it != rCallback.m_aStateChanges.end());
+    return it->second.get_child("state");
+}
+
+// The text the status bar of rView shows for its cell cursor or selection.
+OUString statusText(ScTabViewShell& rView)
+{
+    std::unique_ptr<SfxPoolItem> pState;
+    rView.GetViewFrame().GetBindings().QueryState(SID_TABLE_CELL, pState);
+    const auto* pText = dynamic_cast<const SfxStringItem*>(pState.get());
+    CPPUNIT_ASSERT(pText);
+    return pText->GetValue();
+}
+}
+
+// Error cases: error detail in error help and status bar
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonErrorDetailForSelectedCell)
+{
+    // The error help and the status bar of a view on a failed =PY() cell show the first line of
+    // the reason the service replied, and the error help its traceback.
+    PythonComputeScope aScope;
+    createDoc("empty.ods");
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScTabViewShell* pView = pViewData->GetViewShell();
+    CPPUNIT_ASSERT(pView);
+    ScDocument& rDoc = pViewData->GetDocument();
+    const ScAddress aA1(0, 0, 0);
+    rDoc.SetString(aA1, u"=PY(\"result = 1/0\")"_ustr);
+    rDoc.CalcAll();
+
+    // The service replies with an error of two lines and a traceback.
+    std::string aId;
+    {
+        SolarMutexReleaser aReleaser;
+        CPPUNIT_ASSERT_EQUAL(1, pythoncompute_take_requests(takeId, &aId));
+    }
+    tools::JsonWriter aWriter;
+    aWriter.put("id", aId);
+    aWriter.put("status", "error");
+    aWriter.put("error", "ZeroDivisionError: division by zero\nline 1");
+    aWriter.put("traceback", "Traceback (most recent call last):\n  x = 1 / 0\n");
+    const OString aReply = aWriter.finishAndGetAsOString();
+    {
+        SolarMutexReleaser aReleaser;
+        CPPUNIT_ASSERT_EQUAL(1, pythoncompute_complete(aReply.getStr(), aReply.getLength()));
+    }
+    rDoc.CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, rDoc.GetFormulaCell(aA1)->GetErrCode());
+
+    ScTestViewCallback aView;
+    const boost::property_tree::ptree aState = selectCell(*pView, aView, aA1);
+    CPPUNIT_ASSERT_EQUAL(std::string("#VALUE!"), aState.get<std::string>("error"));
+    CPPUNIT_ASSERT_EQUAL(std::string("ZeroDivisionError: division by zero"),
+                         aState.get<std::string>("errorDescription"));
+    CPPUNIT_ASSERT_EQUAL(std::string("Traceback (most recent call last):\n  x = 1 / 0\n"),
+                         aState.get<std::string>("details"));
+    const OUString aStatus = statusText(*pView);
+    CPPUNIT_ASSERT(aStatus.startsWith("#VALUE!"));
+    CPPUNIT_ASSERT(aStatus.endsWith("ZeroDivisionError: division by zero"));
 }
 
 CPPUNIT_PLUGIN_IMPLEMENT();

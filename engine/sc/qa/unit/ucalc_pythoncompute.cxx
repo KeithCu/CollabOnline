@@ -13,6 +13,7 @@
 
 #include "helper/qahelper.hxx"
 
+#include <clipparam.hxx>
 #include <conditio.hxx>
 #include <docfunc.hxx>
 #include <docoptio.hxx>
@@ -23,6 +24,7 @@
 #include <rangenam.hxx>
 #include <scopetools.hxx>
 #include <simpleformulacalc.hxx>
+#include <sortparam.hxx>
 #include <undomanager.hxx>
 #include <validat.hxx>
 
@@ -37,11 +39,14 @@
 #include <vcl/scheduler.hxx>
 #include <vcl/svapp.hxx>
 
+#include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <stdlib.h>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 class PythonComputeTest : public ScUcalcTestBase
@@ -1622,6 +1627,545 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageErrorClears)
     CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
     CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetCellResultType() != formula::svImage);
 
+    m_pDoc->DeleteTab(0);
+}
+
+namespace
+{
+// The error reply to the request aId: an error of the user's code, or with bTransient an error of
+// coolwsd; with the traceback aTraceback unless it is empty.
+OString errorReply(std::string_view aId, std::string_view aError, bool bTransient,
+                   std::string_view aTraceback = {})
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", aId);
+    aWriter.put("status", "error");
+    aWriter.put("error", aError);
+    if (!aTraceback.empty())
+        aWriter.put("traceback", aTraceback);
+    if (bTransient)
+        aWriter.put("transient", true);
+    return aWriter.finishAndGetAsOString();
+}
+
+/// Takes the one queued request and answers it with the error aError of the user's code, and the
+/// traceback aTraceback unless it is empty.
+void completeError(std::string_view aError, std::string_view aTraceback = {})
+{
+    complete(errorReply(takeOneRequestId(), aError, false, aTraceback));
+}
+
+/// Takes the queued requests, answers each with the error of the user's code paired with its
+/// code, and recalculates rDoc, until no cell sends another request. Each cell sends its own
+/// request, so cells with the same code each send one. Fails if a code has no pair, or if
+/// requests still come after a few rounds.
+void completeEachError(ScDocument& rDoc,
+                       std::initializer_list<std::pair<std::string_view, std::string_view>> aErrors)
+{
+    for (int nRound = 0;; ++nRound)
+    {
+        std::vector<CollectedRequest> aRequests;
+        if (takePythonRequests(aRequests) == 0)
+            return;
+        CPPUNIT_ASSERT_LESS(4, nRound);
+        for (const CollectedRequest& rRequest : aRequests)
+        {
+            const auto it = std::find_if(
+                aErrors.begin(), aErrors.end(),
+                [&rRequest](const auto& rPair) { return rRequest.code == rPair.first; });
+            CPPUNIT_ASSERT_MESSAGE(rRequest.code, it != aErrors.end());
+            complete(errorReply(rRequest.id, it->second, false));
+        }
+        rDoc.CalcAll();
+    }
+}
+
+/// The reason the =PY() call of the cell at rPos gave for its error, or empty if it keeps none.
+OUString pythonReasonAt(const ScDocument& rDoc, const ScAddress& rPos)
+{
+    const ScFormulaCell* pCell = rDoc.GetFormulaCell(rPos);
+    const auto& rDetails = rDoc.GetAddInResultDetails();
+    const auto it = pCell ? rDetails.find(pCell) : rDetails.end();
+    return it == rDetails.end() ? OUString() : it->second.aReason;
+}
+}
+
+// Error cases: error detail and recalculation
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetail)
+{
+    // A failed call keeps the reason the service gave beside the cell, which stays #VALUE!.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    // The call is pending, so the cell keeps no reason yet.
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result = 1/0\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    // The service's error arrives with a traceback.
+    completeError("ZeroDivisionError: division by zero", "Traceback\nZeroDivisionError");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT_EQUAL(u"ZeroDivisionError: division by zero"_ustr, pythonReasonAt(*m_pDoc, aA1));
+    // The traceback of the reply stays beside the reason, as its details, with the error the cell
+    // shows.
+    const ScAddInResultDetail& rKept
+        = m_pDoc->GetAddInResultDetails().at(m_pDoc->GetFormulaCell(aA1));
+    CPPUNIT_ASSERT_EQUAL(u"Traceback\nZeroDivisionError"_ustr, rKept.aDetails);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, rKept.nError);
+    CPPUNIT_ASSERT(rKept.aOutput.isEmpty());
+
+    // A recalculation of the same result keeps it.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"ZeroDivisionError: division by zero"_ustr, pythonReasonAt(*m_pDoc, aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailRefusedRequest)
+{
+    // A request the AddIn refuses gives the AddIn's own reason.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    // The code is 10 bytes, over a cap of 8.
+    pythoncompute_set_max_payload_bytes(8);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result = 2\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA1));
+    const OUString aRefused = pythonReasonAt(*m_pDoc, aA1);
+    CPPUNIT_ASSERT(!aRefused.isEmpty());
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailCellError)
+{
+    // The cell keeps the reason only while it shows the error the failed call gave.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+
+    // IFERROR makes a value of the failure.
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=IFERROR(PY(\"fail_e\");0)"_ustr);
+    m_pDoc->CalcAll();
+    completeError("e failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(0.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    // A later error of the formula's own is not the call's.
+    const ScAddress aA2(0, 1, 0);
+    m_pDoc->SetString(aA2, u"=IFERROR(PY(\"fail_f\");0)+NA()"_ustr);
+    m_pDoc->CalcAll();
+    completeError("f failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(aA2));
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailMarksChanged)
+{
+    // A recalculation that changes the reason of a failed call marks the cell changed, which
+    // refreshes the views whose cursor is on it.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    // A cap of 8 refuses the call of A1, and the reason names the cap.
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aC1(2, 0, 0);
+    m_pDoc->SetValue(aC1, 1.0);
+    pythoncompute_set_max_payload_bytes(8);
+    m_pDoc->SetString(aA1, u"=PY(\"result = 2\";C1)"_ustr);
+    m_pDoc->CalcAll();
+    ScFormulaCell* pCell = m_pDoc->GetFormulaCell(aA1);
+    CPPUNIT_ASSERT(pCell);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    const OUString aReason8 = pythonReasonAt(*m_pDoc, aA1);
+    CPPUNIT_ASSERT(!aReason8.isEmpty());
+
+    // With a cap of 7 and a new value in C1, the same cell calls again and is refused again: the
+    // error stays #VALUE!, and the reason, which names the new cap, changes.
+    pCell->SetChanged(false);
+    pythoncompute_set_max_payload_bytes(7);
+    m_pDoc->SetValue(aC1, 2.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(pCell, m_pDoc->GetFormulaCell(aA1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    const OUString aReason7 = pythonReasonAt(*m_pDoc, aA1);
+    CPPUNIT_ASSERT(!aReason7.isEmpty());
+    CPPUNIT_ASSERT(aReason7 != aReason8);
+    CPPUNIT_ASSERT(pCell->IsChanged());
+
+    // The same reason again is no change of what the cell keeps.
+    CPPUNIT_ASSERT(
+        !m_pDoc->SetAddInResultDetail(*pCell, m_pDoc->GetAddInResultDetails().at(pCell)));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailWaitsForRerun)
+{
+    // Shared session: a recalculation runs a failed call again. The reason of a rerun the AddIn
+    // refuses at once comes with the error the listener is told at the kit's next drain, not
+    // with the error of the run before, which the cell shows until then.
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    // The first run fails, and the arrival's recalculation gives the cell its reason.
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result = x\")"_ustr);
+    m_pDoc->CalcAll();
+    completeError("NameError");
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT_EQUAL(u"NameError"_ustr, pythonReasonAt(*m_pDoc, aA1));
+
+    // The code is 10 bytes, so a cap of 8 refuses the rerun this recalculation starts. The cell
+    // still shows the first run's error, which no longer has a reason.
+    pythoncompute_set_max_payload_bytes(8);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT(pythonReasonAt(*m_pDoc, aA1).isEmpty());
+
+    // The kit's drain finds no request, since the AddIn refused the rerun without queuing it, and
+    // tells the listener the refusal; the recalculation that follows gives the refusal's reason.
+    std::vector<CollectedRequest> aRequests;
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    const OUString aReason = pythonReasonAt(*m_pDoc, aA1);
+    CPPUNIT_ASSERT(!aReason.isEmpty());
+    CPPUNIT_ASSERT(aReason != u"NameError"_ustr);
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Error cases: formula composition and names
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailErrorArgument)
+{
+    // The cell keeps a reason only when the call ran: an error argument stops it before it runs.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    // A1 calls the service with C1 and fails.
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aC1(2, 0, 0);
+    m_pDoc->SetValue(aC1, 1.0);
+    m_pDoc->SetString(aA1, u"=PY(\"result = 1/0\";C1)"_ustr);
+    m_pDoc->CalcAll();
+    completeError("ZeroDivisionError: division by zero");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"ZeroDivisionError: division by zero"_ustr, pythonReasonAt(*m_pDoc, aA1));
+
+    // An error in C1: the same cell shows an error, and keeps no reason.
+    ScFormulaCell* pCell = m_pDoc->GetFormulaCell(aA1);
+    m_pDoc->SetString(aC1, u"=1/0"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(pCell, m_pDoc->GetFormulaCell(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetErrCode(aA1) != FormulaError::NONE);
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    // The arguments of the failed call come back: the AddIn's cache answers them with the same
+    // failure, and the reason returns.
+    m_pDoc->SetValue(aC1, 1.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"ZeroDivisionError: division by zero"_ustr, pythonReasonAt(*m_pDoc, aA1));
+
+    // New code that succeeds leaves no reason, neither while it is pending nor once it is done.
+    m_pDoc->SetString(aA1, u"=PY(\"result = 1\";C1)"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+    completeOk(1.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailBranchNotReached)
+{
+    // The reason follows the PY() calls the last interpret reached: a branch IF does not take
+    // gives none.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    // D1 makes A1 take the branch that calls the service, which fails.
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aD1(3, 0, 0);
+    m_pDoc->SetValue(aD1, 1.0);
+    m_pDoc->SetString(aA1, u"=IF(D1;PY(\"fail_if\");1)"_ustr);
+    m_pDoc->CalcAll();
+    completeError("if failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"if failed"_ustr, pythonReasonAt(*m_pDoc, aA1));
+
+    // The other branch calls nothing, so the cell drops the reason.
+    m_pDoc->SetValue(aD1, 0.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailIfError)
+{
+    // Of several failed calls in one formula, the cell keeps the reason of the last one whose
+    // error it shows; IFERROR drops those of the calls in the argument it replaces.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+
+    // The second call is not sent while the first is pending, and does not run once the first
+    // has failed, so the reason is the first's.
+    const ScAddress aA2(0, 1, 0);
+    m_pDoc->SetString(aA2, u"=PY(\"fail_a\")+PY(\"fail_b\")"_ustr);
+    m_pDoc->CalcAll();
+    completeError("a failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA2));
+    CPPUNIT_ASSERT_EQUAL(u"a failed"_ustr, pythonReasonAt(*m_pDoc, aA2));
+
+    // A failure IFERROR hides is followed by the one the cell shows.
+    const ScAddress aA3(0, 2, 0);
+    m_pDoc->SetString(aA3, u"=IFERROR(PY(\"fail_c\");0)+PY(\"fail_d\")"_ustr);
+    m_pDoc->CalcAll();
+    completeEachError(*m_pDoc, { { "fail_c", "c failed" }, { "fail_d", "d failed" } });
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA3));
+    CPPUNIT_ASSERT_EQUAL(u"d failed"_ustr, pythonReasonAt(*m_pDoc, aA3));
+
+    // The call whose error the cell shows gives the reason, before or after the one IFERROR
+    // replaces, also once an operator has taken its error.
+    const ScAddress aA4(0, 3, 0);
+    const ScAddress aA5(0, 4, 0);
+    const ScAddress aA6(0, 5, 0);
+    m_pDoc->SetString(aA4, u"=PY(\"fail_g\")+IFERROR(PY(\"fail_h\");0)"_ustr);
+    m_pDoc->SetString(aA5, u"=IFERROR(PY(\"fail_h\");0)+PY(\"fail_g\")"_ustr);
+    m_pDoc->SetString(aA6, u"=1+PY(\"fail_g\")+IFERROR(1/0;0)"_ustr);
+    m_pDoc->CalcAll();
+    completeEachError(*m_pDoc, { { "fail_g", "g failed" }, { "fail_h", "h failed" } });
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA4));
+    CPPUNIT_ASSERT_EQUAL(u"g failed"_ustr, pythonReasonAt(*m_pDoc, aA4));
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA5));
+    CPPUNIT_ASSERT_EQUAL(u"g failed"_ustr, pythonReasonAt(*m_pDoc, aA5));
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA6));
+    CPPUNIT_ASSERT_EQUAL(u"g failed"_ustr, pythonReasonAt(*m_pDoc, aA6));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailLet)
+{
+    // A call inside a LET or LAMBDA body, also of a LAMBDA held in another cell, gives the cell
+    // that evaluates it the reason.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=LET(f;LAMBDA(x;PY(x));f(\"fail_let\"))"_ustr);
+    m_pDoc->CalcAll();
+    completeError("let failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT_EQUAL(u"let failed"_ustr, pythonReasonAt(*m_pDoc, aA1));
+
+    // A2 holds the LAMBDA and B2 calls it: B2 keeps the reason, and A2, which calls nothing,
+    // none.
+    const ScAddress aA2(0, 1, 0);
+    const ScAddress aB2(1, 1, 0);
+    m_pDoc->SetString(aA2, u"=LAMBDA(x;PY(x))"_ustr);
+    m_pDoc->SetString(aB2, u"=A2(\"fail_lambda\")"_ustr);
+    m_pDoc->CalcAll();
+    completeError("lambda failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aB2));
+    CPPUNIT_ASSERT_EQUAL(u"lambda failed"_ustr, pythonReasonAt(*m_pDoc, aB2));
+    CPPUNIT_ASSERT(pythonReasonAt(*m_pDoc, aA2).isEmpty());
+
+    // A LAMBDA call that IFERROR replaces gives no reason, before or after the one that shows.
+    const ScAddress aA3(0, 2, 0);
+    const ScAddress aA4(0, 3, 0);
+    m_pDoc->SetString(aA3, u"=A2(\"fail_m\")+IFERROR(A2(\"fail_n\");0)"_ustr);
+    m_pDoc->SetString(aA4, u"=IFERROR(A2(\"fail_n\");0)+A2(\"fail_m\")"_ustr);
+    m_pDoc->CalcAll();
+    completeEachError(*m_pDoc, { { "fail_m", "m failed" }, { "fail_n", "n failed" } });
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA3));
+    CPPUNIT_ASSERT_EQUAL(u"m failed"_ustr, pythonReasonAt(*m_pDoc, aA3));
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA4));
+    CPPUNIT_ASSERT_EQUAL(u"m failed"_ustr, pythonReasonAt(*m_pDoc, aA4));
+
+    // A binding the body absorbs keeps its reason for the error the body then shows itself.
+    // The #VALUE! constant is the call's error, NoValue, and comes from no PY() call.
+    const ScAddress aA5(0, 4, 0);
+    m_pDoc->SetString(aA5, u"=LET(x;PY(\"fail_bound\");IFERROR(x;0)+#VALUE!)"_ustr);
+    m_pDoc->CalcAll();
+    completeError("bound failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA5));
+    CPPUNIT_ASSERT_EQUAL(u"bound failed"_ustr, pythonReasonAt(*m_pDoc, aA5));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailNameRedefined)
+{
+    // A named expression that is redefined without PY() recompiles its cells in place; their next
+    // interpret drops the reason.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    CPPUNIT_ASSERT(m_pDoc->GetRangeName().insert(
+        std::make_unique<ScRangeData>(*m_pDoc, u"PYNAME"_ustr, u"PY(\"fail_name\")"_ustr)));
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PYNAME"_ustr);
+    m_pDoc->CalcAll();
+    completeError("name failed");
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(u"name failed"_ustr, pythonReasonAt(*m_pDoc, aA1));
+
+    // PYNAME becomes 1 through the Manage Names path, which recompiles A1 without a new cell.
+    std::map<OUString, ScRangeName> aNewNames;
+    aNewNames[STR_GLOBAL_RANGE_NAME].insert(
+        std::make_unique<ScRangeData>(*m_pDoc, u"PYNAME"_ustr, u"1"_ustr));
+    m_xDocShell->GetDocFunc().ModifyAllRangeNames(aNewNames);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    m_pDoc->DeleteTab(0);
+}
+
+namespace
+{
+// Recalculates rDoc, answers the one call that sends with an error and a traceback, and
+// recalculates again. The cache key holds the calling cell, so a moved or pasted cell calls again.
+void answerFailedCall(ScDocument& rDoc)
+{
+    rDoc.CalcAll();
+    completeError("follow failed", "tb\nline");
+    rDoc.CalcAll();
+}
+
+// Calls the service from rPos and answers with an error and a traceback, which the cell keeps.
+void keepFailedCall(ScDocument& rDoc, const ScAddress& rPos)
+{
+    rDoc.SetString(rPos, u"=PY(\"follow\")"_ustr);
+    answerFailedCall(rDoc);
+}
+
+// Whether the cell at rPos keeps the reason, the traceback and the error keepFailedCall gives.
+bool keepsError(const ScDocument& rDoc, const ScAddress& rPos)
+{
+    const ScFormulaCell* pCell = rDoc.GetFormulaCell(rPos);
+    const auto& rDetails = rDoc.GetAddInResultDetails();
+    const auto it = pCell ? rDetails.find(pCell) : rDetails.end();
+    return it != rDetails.end()
+           && it->second
+                  == ScAddInResultDetail{ u"follow failed"_ustr, u"tb\nline"_ustr,
+                                          FormulaError::NoValue, OUString() };
+}
+}
+
+// Error cases: clipboard, sheet operations, and undo
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailFollowsCellToClipboard)
+{
+    // The clipboard and the pasted cell keep the reason, also once the pasted cell's
+    // recalculation has run its call again and failed the same way.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"S0"_ustr);
+    const ScAddress aB2(1, 1, 0);
+    keepFailedCall(*m_pDoc, aB2);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aB2));
+
+    // Copy B2 to the clipboard.
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    ScDocument aClipDoc(SCDOCMODE_CLIP);
+    m_pDoc->CopyToClip(ScClipParam(ScRange(aB2), false), &aClipDoc, &aMark, false, true);
+    CPPUNIT_ASSERT(keepsError(aClipDoc, aB2));
+
+    // Paste it to E2.
+    const ScAddress aE2(4, 1, 0);
+    aMark.SetMarkArea(ScRange(aE2));
+    m_pDoc->CopyFromClip(ScRange(aE2), aMark, InsertDeleteFlags::ALL, nullptr, &aClipDoc);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aE2));
+    answerFailedCall(*m_pDoc);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aE2));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailSurvivesDeleteContentsUndo)
+{
+    // Delete Contents removes the reason, and its undo brings it back.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"S0"_ustr);
+    const ScAddress aB2(1, 1, 0);
+    keepFailedCall(*m_pDoc, aB2);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aB2));
+
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    aMark.SetMarkArea(ScRange(aB2));
+    CPPUNIT_ASSERT(
+        m_xDocShell->GetDocFunc().DeleteContents(aMark, InsertDeleteFlags::CONTENTS, true, false));
+    CPPUNIT_ASSERT(m_pDoc->GetAddInResultDetails().empty());
+
+    // The undo document's clone of the cell carries the reason back.
+    m_xDocShell->GetUndoManager()->Undo();
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aB2));
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aB2));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailFollowsRowInsertAndSort)
+{
+    // A row inserted above, a sort, and a sheet inserted before move the cell, and the reason
+    // with it. The moved cell's recalculation runs its call again.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"S0"_ustr);
+    const ScAddress aB2(1, 1, 0);
+    keepFailedCall(*m_pDoc, aB2);
+
+    // A row inserted above moves B2 to B3.
+    CPPUNIT_ASSERT(m_pDoc->InsertRow(ScRange(0, 0, 0, m_pDoc->MaxCol(), 0, 0)));
+    const ScAddress aB3(1, 2, 0);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aB3));
+
+    // Sorting B3:C4 by C puts the row of C4 = 1 first, so the cell moves to B4 and B3 is 5.
+    const ScAddress aC3(2, 2, 0);
+    const ScAddress aB4(1, 3, 0);
+    const ScAddress aC4(2, 3, 0);
+    m_pDoc->SetValue(aC3, 2.0);
+    m_pDoc->SetValue(aB4, 5.0);
+    m_pDoc->SetValue(aC4, 1.0);
+    ScSortParam aSortData;
+    aSortData.nCol1 = 1;
+    aSortData.nCol2 = 2;
+    aSortData.nRow1 = 2;
+    aSortData.nRow2 = 3;
+    aSortData.maKeyState[0].bDoSort = true;
+    aSortData.maKeyState[0].nField = 2;
+    aSortData.maKeyState[0].bAscending = true;
+    m_pDoc->Sort(0, aSortData, false, true, nullptr, nullptr);
+    CPPUNIT_ASSERT_EQUAL(5.0, m_pDoc->GetValue(aB3));
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aB4));
+    answerFailedCall(*m_pDoc);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aB4));
+
+    // A sheet inserted before moves B4 to the next sheet, and the reason with it.
+    m_pDoc->InsertTab(0, u"New"_ustr);
+    const ScAddress aNextB4(1, 3, 1);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aNextB4));
+    answerFailedCall(*m_pDoc);
+    CPPUNIT_ASSERT(keepsError(*m_pDoc, aNextB4));
+
+    m_pDoc->DeleteTab(1);
     m_pDoc->DeleteTab(0);
 }
 
