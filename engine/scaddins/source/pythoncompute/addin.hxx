@@ -18,11 +18,13 @@
 #include <com/sun/star/sheet/XCompatibilityNames.hpp>
 #include <com/sun/star/sheet/XVolatileResult.hpp>
 #include <com/sun/star/table/CellAddress.hpp>
+#include <org/collaboraoffice/sheet/XAddInFunctionCapabilities.hpp>
 #include <org/collaboraoffice/sheet/addin/XPythonComputeFunctions.hpp>
 #include <cppuhelper/implbase.hxx>
 
 class ScaPythonComputeAddIn final
     : public cppu::WeakImplHelper<css::sheet::XAddIn, css::sheet::XCompatibilityNames,
+                                  org::collaboraoffice::sheet::XAddInFunctionCapabilities,
                                   org::collaboraoffice::sheet::addin::XPythonComputeFunctions,
                                   css::lang::XServiceName, css::lang::XServiceInfo>
 {
@@ -66,6 +68,9 @@ public:
     // XCompatibilityNames
     virtual cpo::uno::Sequence<css::sheet::LocalizedName>
     getCompatibilityNames(const OUString& aProgrammaticName) override;
+
+    // XAddInFunctionCapabilities
+    virtual sal_Int32 getFunctionCapabilities(const OUString& aProgrammaticName) override;
 };
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

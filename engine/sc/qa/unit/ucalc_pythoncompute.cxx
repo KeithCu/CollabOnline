@@ -150,6 +150,68 @@ struct ResetAddIn
 {
     ~ResetAddIn() { pythoncompute_reset_for_tests(); } // also if an assert fails
 };
+
+struct CollectedRequest
+{
+    std::string id;
+    std::string code;
+    std::string data; // empty if the call has no data argument
+    bool shared = false;
+};
+
+int collectRequest(void* pUserData, const pythoncompute_request* pRequest)
+{
+    if (Application::GetSolarMutex().IsCurrentThread())
+        return 0;
+    CollectedRequest& rCollected
+        = static_cast<std::vector<CollectedRequest>*>(pUserData)->emplace_back();
+    rCollected.id.assign(pRequest->id, pRequest->idLen);
+    rCollected.code.assign(pRequest->code, pRequest->codeLen);
+    if (pRequest->data)
+        rCollected.data.assign(pRequest->data, pRequest->dataLen);
+    rCollected.shared = pRequest->shared != 0;
+    return 1;
+}
+
+// Take queued requests into rRequests without holding SolarMutex and return the count.
+int takePythonRequests(std::vector<CollectedRequest>& rRequests)
+{
+    SolarMutexReleaser aReleaser; // take_requests must run without Solar
+    return pythoncompute_take_requests(collectRequest, &rRequests);
+}
+
+// Complete rRequest with numeric fResult.
+void answerPython(const CollectedRequest& rRequest, double fResult)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", rRequest.id);
+    aWriter.put("status", "ok");
+    aWriter.put("result", fResult);
+    complete(aWriter.finishAndGetAsOString());
+}
+
+/** Parses a 2D JSON data grid into cell strings and compares it against aExpected. */
+void assertDataGrid(const std::string& rJson,
+                    std::initializer_list<std::initializer_list<std::string_view>> aExpected)
+{
+    boost::property_tree::ptree aTree;
+    std::istringstream aStream(rJson);
+    boost::property_tree::read_json(aStream, aTree);
+    CPPUNIT_ASSERT_EQUAL(aExpected.size(), aTree.size());
+    auto itRow = aTree.begin();
+    for (const auto& rExpectedRow : aExpected)
+    {
+        const boost::property_tree::ptree& rActualRow = itRow->second;
+        CPPUNIT_ASSERT_EQUAL(rExpectedRow.size(), rActualRow.size());
+        auto itCell = rActualRow.begin();
+        for (const std::string_view& sExpected : rExpectedRow)
+        {
+            CPPUNIT_ASSERT_EQUAL(std::string(sExpected), itCell->second.get_value<std::string>());
+            ++itCell;
+        }
+        ++itRow;
+    }
+}
 }
 
 CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorNoStorm)
@@ -399,23 +461,44 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeBusyRangeArg)
 
 CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorRangeArg)
 {
-    // A range argument that holds an error other than Busy is still Err:504, and the add-in is
-    // not called.
+    // A range or matrix argument that holds an error other than Busy passes the error to Python
+    // as text, and the add-in is called.
     KitBrokers aKitBrokers;
     ResetAddIn aReset;
 
-    // A1:A2 holds a value and #N/A. B1 passes A1:A2 to a =PY() call.
+    // A1:A2 holds a value and #N/A. B1 passes A1:A2 as a range, C1 as a matrix.
     m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aA2(0, 1, 0);
     const ScAddress aB1(1, 0, 0);
-    m_pDoc->SetValue(ScAddress(0, 0, 0), 1.0);
-    m_pDoc->SetString(ScAddress(0, 1, 0), u"=NA()"_ustr);
+    const ScAddress aC1(2, 0, 0);
+    m_pDoc->SetValue(aA1, 1.0);
+    m_pDoc->SetString(aA2, u"=NA()"_ustr);
     m_pDoc->SetString(aB1, u"=PY(\"result=1\";A1:A2)"_ustr);
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    m_pDoc->InsertMatrixFormula(aC1.Col(), aC1.Row(), aC1.Col(), aC1.Row(), aMark,
+                                u"=PY(\"result=1+0\";A1:A2*1)"_ustr);
     m_pDoc->CalcAll();
 
-    // B1 is Err:504, not Busy, and no request is queued.
-    CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalParameter, m_pDoc->GetErrCode(aB1));
-    std::string aLast;
-    CPPUNIT_ASSERT_EQUAL(0, takeRequests(aLast));
+    // Neither cell is Err:504: both send their requests and wait.
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aB1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aC1));
+
+    // Both requests carry #N/A as text; answer each and check the values.
+    std::vector<CollectedRequest> aRequests;
+    CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests));
+    for (const CollectedRequest& rRequest : aRequests)
+    {
+        assertDataGrid(rRequest.data, { { "1" }, { "#N/A" } });
+        answerPython(rRequest, 7.0);
+    }
+    m_pDoc->CalcAll();
+    for (const ScAddress& rPos : { aB1, aC1 })
+    {
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(rPos));
+        CPPUNIT_ASSERT_EQUAL(7.0, m_pDoc->GetValue(rPos));
+    }
 
     m_pDoc->DeleteTab(0);
 }
@@ -875,28 +958,6 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageDeleteContentsUndo
 
 namespace
 {
-struct CollectedRequest
-{
-    std::string id;
-    std::string code;
-    std::string data; // empty if the call has no data argument
-    bool shared = false;
-};
-
-int collectRequest(void* pUserData, const pythoncompute_request* pRequest)
-{
-    if (Application::GetSolarMutex().IsCurrentThread())
-        return 0;
-    CollectedRequest& rCollected
-        = static_cast<std::vector<CollectedRequest>*>(pUserData)->emplace_back();
-    rCollected.id.assign(pRequest->id, pRequest->idLen);
-    rCollected.code.assign(pRequest->code, pRequest->codeLen);
-    if (pRequest->data)
-        rCollected.data.assign(pRequest->data, pRequest->dataLen);
-    rCollected.shared = pRequest->shared != 0;
-    return 1;
-}
-
 struct PythonComputeScope
 {
     PythonComputeScope() { setenv("COOL_PYTHON_COMPUTE", "1", 1); }
@@ -924,23 +985,6 @@ void addPythonSharedSessionProperty(const ScDocShell& rDocShell)
     xSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
         u"PythonSharedSession"_ustr, css::beans::PropertyAttribute::REMOVABLE,
         cpo::uno::Any(true));
-}
-
-// Take queued requests into rRequests without holding SolarMutex and return the count.
-int takePythonRequests(std::vector<CollectedRequest>& rRequests)
-{
-    SolarMutexReleaser aReleaser; // take_requests must run without Solar
-    return pythoncompute_take_requests(collectRequest, &rRequests);
-}
-
-// Complete rRequest with numeric fResult.
-void answerPython(const CollectedRequest& rRequest, double fResult)
-{
-    tools::JsonWriter aWriter;
-    aWriter.put("id", rRequest.id);
-    aWriter.put("status", "ok");
-    aWriter.put("result", fResult);
-    complete(aWriter.finishAndGetAsOString());
 }
 
 // Answer rRequest as the service does, with the flat list rValues.
@@ -1652,6 +1696,183 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeRangeResultOrientation)
     m_pDoc->DeleteTab(0);
 }
 
+// Error cells as arguments
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorArguments)
+{
+    // A bare reference propagates its error and Python is not called; a range mixing an error
+    // and an empty cell passes the error text and "".
+    PythonComputeScope aScope;
+    std::vector<CollectedRequest> aRequests;
+
+    // A2 is #DIV/0!, A4 is #N/A, and A5 is empty.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA2(0, 1, 0), aA4(0, 3, 0);
+    const ScAddress aB1(1, 0, 0), aB4(1, 3, 0);
+    m_pDoc->SetString(aA2, u"=1/0"_ustr);
+    m_pDoc->SetString(aA4, u"=NA()"_ustr);
+
+    // B1: the bare reference propagates; no request.
+    m_pDoc->SetString(aB1, u"=PY(\"result=0\";A2)"_ustr);
+    // B4: error and empty in one range.
+    m_pDoc->SetString(aB4, u"=PY(\"result=len(data)+2\";A4:A5)"_ustr);
+
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::DivisionByZero, m_pDoc->GetErrCode(aB1));
+
+    // Only B4 sends a request; the empty cell is "".
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string("result=len(data)+2"), aRequests[0].code);
+    assertDataGrid(aRequests[0].data, { { "#N/A" }, { "" } });
+    answerPython(aRequests[0], 1.0);
+
+    // B4 takes the answer, and a recalculation sends nothing more.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(aB4));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aB4));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Error cases: pending and derived error inputs
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeDerivedErrorInputWaits)
+{
+    // Passes without this change; guards IsControlError: Busy is never sent as text.
+    // A formula calculated from a pending =PY() cell is Busy too: a =PY() whose range argument
+    // holds such a cell, or whose matrix argument is calculated from the pending cell, is Busy
+    // and waits for the result.
+    PythonComputeScope aScope;
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // A1 is pending and B1 is Busy while it waits. C1 reads B1:B2 as a range, D1 reads A1:A2*2
+    // and F1 reads B1:B2*1 as matrices.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0), aA2(0, 1, 0), aB1(1, 0, 0), aB2(1, 1, 0);
+    const ScAddress aC1(2, 0, 0), aD1(3, 0, 0), aF1(5, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=3\")"_ustr);
+    m_pDoc->SetValue(aA2, 5.0);
+    m_pDoc->SetString(aB1, u"=A1*2"_ustr);
+    m_pDoc->SetString(aB2, u"=A2*2"_ustr);
+    m_pDoc->SetString(aC1, u"=PY(\"result=len(data)+0\";B1:B2)"_ustr);
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    m_pDoc->InsertMatrixFormula(aD1.Col(), aD1.Row(), aD1.Col(), aD1.Row(), aMark,
+                                u"=PY(\"result=len(data)+1\";A1:A2*2)"_ustr);
+    m_pDoc->InsertMatrixFormula(aF1.Col(), aF1.Row(), aF1.Col(), aF1.Row(), aMark,
+                                u"=PY(\"result=len(data)+2\";B1:B2*1)"_ustr);
+
+    // Only A1 sends a request; C1, D1, and F1 are Busy.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT(isBusyCell(*m_pDoc, aB1));
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string("result=3"), aRequests.back().code);
+    for (const ScAddress& rPos : { aC1, aD1, aF1 })
+    {
+        CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(rPos));
+        CPPUNIT_ASSERT(isBusyCell(*m_pDoc, rPos));
+    }
+
+    // The result reaches B1 and the matrices; each call is made once, with 6 and 10.
+    answerPython(aRequests.back(), 3.0);
+    m_pDoc->CalcFormulaTree();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(3, takePythonRequests(aRequests));
+    for (const CollectedRequest& rRequest : aRequests)
+    {
+        assertDataGrid(rRequest.data, { { "6" }, { "10" } });
+        answerPython(rRequest, 2.0);
+    }
+
+    // Each of the three takes its answer and is no longer Busy.
+    m_pDoc->CalcFormulaTree();
+    for (const ScAddress& rPos : { aC1, aD1, aF1 })
+    {
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(rPos));
+        CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(rPos));
+        CPPUNIT_ASSERT(!isBusyCell(*m_pDoc, rPos));
+    }
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeDerivedErrorInputSourceFails)
+{
+    // The wait ends with the source: a source that finishes with an error leaves a #VALUE! that
+    // is data, and the call is made once with it as text.
+    PythonComputeScope aScope;
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // A1 is pending, B1 is Busy while it waits, and C1 reads B1 as a one-cell range.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0), aB1(1, 0, 0), aC1(2, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=3\")"_ustr);
+    m_pDoc->SetString(aB1, u"=A1*2"_ustr);
+    m_pDoc->SetString(aC1, u"=PY(\"result=len(data)\";B1:B1)"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string("result=3"), aRequests.back().code);
+    CPPUNIT_ASSERT_EQUAL(u"#BUSY!"_ustr, m_pDoc->GetString(aC1));
+
+    // A1's code fails: B1 is now the error of a finished cell, and C1 sends it as text.
+    tools::JsonWriter aWriter;
+    aWriter.put("id", aRequests.back().id);
+    aWriter.put("status", "error");
+    aWriter.put("error", "boom");
+    complete(aWriter.finishAndGetAsOString());
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT(!isBusyCell(*m_pDoc, aA1));
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string("result=len(data)"), aRequests.back().code);
+    assertDataGrid(aRequests.back().data, { { "#VALUE!" } });
+
+    // C1 takes the answer.
+    answerPython(aRequests.back(), 1.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(aC1));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aC1));
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeDerivedErrorInputDeletedRef)
+{
+    // A reference whose row was deleted is #REF!, and a =PY() cell that takes it in its range
+    // gets the #REF! as text without waiting.
+    PythonComputeScope aScope;
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // B1 refers to A5, and row 5 is deleted, so B1 is #REF!. A =PY() cell then takes A5.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA5(0, 4, 0), aB1(1, 0, 0), aC1(2, 0, 0);
+    m_pDoc->SetValue(aA5, 1.0);
+    m_pDoc->SetString(aB1, u"=A5*2"_ustr);
+    m_pDoc->DeleteRow(ScRange(0, aA5.Row(), 0, m_pDoc->MaxCol(), aA5.Row(), 0));
+    m_pDoc->SetString(aA5, u"=PY(\"result=3\")"_ustr);
+    m_pDoc->SetString(aC1, u"=PY(\"result=len(data)\";B1:B1)"_ustr);
+
+    // A5 and C1 each send a request; C1's carries the #REF! as text.
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoRef, m_pDoc->GetErrCode(aB1));
+    CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests));
+    int nC1Requests = 0;
+    for (const CollectedRequest& rRequest : aRequests)
+    {
+        if (rRequest.code == "result=len(data)")
+        {
+            ++nC1Requests;
+            assertDataGrid(rRequest.data, { { "#REF!" } });
+        }
+    }
+    CPPUNIT_ASSERT_EQUAL(1, nC1Requests);
+
+    m_pDoc->DeleteTab(0);
+}
+
 // Error cases: circular references
 
 // A =PY() cell referencing itself directly or in a range should fail with a circular or
@@ -1665,17 +1886,27 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSelfReferenceIsCircular
     m_pDoc->InsertTab(0, u"Py"_ustr);
     const ScAddress aA1(0, 0, 0);
     const ScAddress aD1(3, 0, 0);
+    const ScAddress aF1(5, 0, 0);
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
     // Test isolated mode first, then document mode.
     for (const char* pSession : { "isolated", "document" })
     {
         setKitSession(pSession);
         m_pDoc->SetString(aA1, u"=PY(\"result=1\";A1)"_ustr);
-        // Range self-reference fails on the error cell during add-in range conversion.
+        // The range argument covers the cell itself; the fill fails on its circular error
+        // and Python is not called.
         m_pDoc->SetString(aD1, u"=PY(\"result=1\";D1:E2)"_ustr);
+        // So does a matrix argument built from a range that covers the cell: the array formula
+        // keeps F1:G2 a matrix, so its circular element reaches the matrix fill, which keeps the
+        // error at the interpreter and never calls Python.
+        m_pDoc->InsertMatrixFormula(aF1.Col(), aF1.Row(), aF1.Col(), aF1.Row(), aMark,
+                                    u"=PY(\"result=1\";F1:G2*1)"_ustr);
         m_pDoc->CalcAll();
         CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
         CPPUNIT_ASSERT_EQUAL(FormulaError::CircularReference, m_pDoc->GetErrCode(aA1));
         CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalParameter, m_pDoc->GetErrCode(aD1));
+        CPPUNIT_ASSERT_EQUAL(FormulaError::CircularReference, m_pDoc->GetErrCode(aF1));
         // Recalculating again should still send nothing.
         m_pDoc->CalcAll();
         CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
@@ -1715,6 +1946,27 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSelfReferenceIterationS
 }
 
 // Error cases: image errors
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageAndErrorInRange)
+{
+    // The error cell counts as text, so only the image fails the fill and the range error is
+    // IllegalParameter.
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0), aA2(0, 1, 0), aB1(1, 0, 0);
+    enterImageCell(*m_pDoc, aA1);
+    m_pDoc->SetString(aA2, u"=1/0"_ustr);
+    m_pDoc->SetString(aB1, u"=PY(\"result=1\";A1:A2)"_ustr);
+    m_pDoc->CalcAll();
+
+    CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalParameter, m_pDoc->GetErrCode(aB1));
+    std::string aLast;
+    CPPUNIT_ASSERT_EQUAL(0, takeRequests(aLast));
+
+    m_pDoc->DeleteTab(0);
+}
+
 // An error in the user's code should clear a previous image and show #VALUE!.
 CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageErrorClears)
 {

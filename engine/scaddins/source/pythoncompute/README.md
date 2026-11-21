@@ -142,12 +142,15 @@ after its window. The reset marks only the document's `=PY()` / `=PYTHON()` form
 recalculates those, so an unrelated formula is not recalculated.
 
 **Pending inputs:** a result with no answer yet is the Busy error (`#BUSY!`). In every session
-mode, isolated included, a `=PY()` call whose argument is a Busy cell, or a range that covers one,
-is not made: it is Busy too, as a formula is for any error argument, so the wait passes on to its
-dependents. The input's result dirties the cell, which then calls. A copy of a Busy cell, such as
-the one undo restores, is dirty, so its next calculation listens to the result again. A cell whose
-text really is `#BUSY!` is data. While a cell is Busy, a recalculation
-of it settles: it reruns no call, and records its claims only once its result is no longer Busy.
+mode, isolated included, a `=PY()` call whose argument is a Busy cell, a range that covers one, or
+a matrix with a Busy element is not made: it is Busy too, as a formula is for any error argument,
+so the wait passes on to its dependents. Busy is never sent as error text (see Errors in arguments).
+A formula that propagates the error of a Busy cell (`=A1*2`, `A1:A3*2`) is Busy itself, so a
+`=PY()` that reads it waits too, however many cells away the pending one is. The input's result
+dirties the cell, which then calls. A copy of a Busy cell, such as the one undo restores, is dirty,
+so its next calculation listens to the result again. A cell whose text really is `#BUSY!` is data.
+While a cell is Busy, a recalculation of it settles: it reruns no call, and records its claims
+only once its result is no longer Busy.
 
 **Cache entries** are `{weak volatile, Pending|Ok|Error|Rerun, sheet, rerunWhenDone, retryAfter,
 shared, claimable, claimed}`.
@@ -226,6 +229,27 @@ Single-cell formulas currently keep only the matrix's top-left value; automatic 
 Scripts written against the flat convention change meaning: a column has shape (N, 1) in Python,
 not (1, N), so `data[0]`, `len(data)` and `data.shape` change, and a flat result fills down
 instead of across.
+
+**Errors in arguments:**
+- An error cell in a range or a matrix argument reaches Python as a string with its fixed English
+  name: `"#DIV/0!"`, `"#VALUE!"`, `"#REF!"`, `"#NUM!"`, `"#N/A"`, `"#NAME?"`, `"#NULL!"`,
+  `"#SPILL!"`, `"#CALC!"` or `"#BLOCKED!"`, and `"Err:<n>"` (Calc's error code) for an error
+  without an English constant. The name does not depend on the UI language, and Python still runs.
+  The add-in declares this per function with the `ERRORS_AS_TEXT` flag of
+  `org::collaboraoffice::sheet::XAddInFunctionCapabilities`, which Calc reads once when it
+  registers the add-in; the conversion is Calc's.
+- A one-cell range is a range: `A1:A1`, `$A$1:$A$1`, `OFFSET(A1;0;0;1;1)` and `INDIRECT("A1:A1")`
+  pass the error text, and so does a 1×1 matrix such as `TRANSPOSE(A1:A1)`.
+- A circular reference in a range or matrix argument, including a range that covers the formula
+  cell itself, still fails the call and Python is not called.
+- An error in a cell reference or a scalar (`A1`, an `INDEX` that yields one cell such as
+  `INDEX(A1:A3;2)`, `OFFSET(A1;1;0)`, `1/0`) propagates as the formula's error and Python is not
+  called; write `A1:A1` to handle the error in Python. A one-cell range and a single cell name the
+  same cell but arrive as different shapes (`[[x]]` vs `x`); only the formula decides which error
+  rule applies.
+- A Busy cell or element (a pending `=PY()` result, or a formula calculated from one) is not sent
+  as text (`FormulaError::Busy`, `Err:1001`); the call is Busy and waits (see Pending inputs).
+- A text cell that holds `#DIV/0!` and an error cell are the same string in Python.
 
 **Images:** the bytes of `images[]` come from the compute service, which runs the user's code. The
 first entry's `data_b64` is the result; the other entries are checked as JSON and dropped. An empty

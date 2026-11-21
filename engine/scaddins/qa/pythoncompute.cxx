@@ -27,7 +27,9 @@
 #include <com/sun/star/table/CellAddress.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultHardRecalc.hpp>
 #include <org/collaboraoffice/sheet/addin/XPythonComputeFunctions.hpp>
+#include <org/collaboraoffice/sheet/AddInFunctionCapability.hpp>
 #include <org/collaboraoffice/sheet/VolatileResultDetail.hpp>
+#include <org/collaboraoffice/sheet/XAddInFunctionCapabilities.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultClaim.hpp>
 #include <org/collaboraoffice/sheet/XVolatileResultDetail.hpp>
 #include <cpo/uno/Reference.hxx>
@@ -482,6 +484,19 @@ CPPUNIT_TEST_FIXTURE(Test, test_displayNames)
     CPPUNIT_ASSERT(mxAddIn->getArgumentDescription(u"getPy"_ustr, 1).isEmpty());
     CPPUNIT_ASSERT(!mxAddIn->getArgumentDescription(u"getPy"_ustr, 2).isEmpty());
     CPPUNIT_ASSERT(!mxAddIn->getArgumentDescription(u"getPy"_ustr, 3).isEmpty());
+}
+
+CPPUNIT_TEST_FIXTURE(Test, test_functionCapabilities)
+{
+    // Both functions take the error cells of a range or matrix argument as their error text.
+    // Calc reads this once per function when it registers the add-in.
+    const cpo::uno::Reference<org::collaboraoffice::sheet::XAddInFunctionCapabilities>
+        xCapabilities(mxAddIn, cpo::uno::UNO_QUERY_THROW);
+    CPPUNIT_ASSERT_EQUAL(org::collaboraoffice::sheet::AddInFunctionCapability::ERRORS_AS_TEXT,
+                         xCapabilities->getFunctionCapabilities(u"getPy"_ustr));
+    CPPUNIT_ASSERT_EQUAL(org::collaboraoffice::sheet::AddInFunctionCapability::ERRORS_AS_TEXT,
+                         xCapabilities->getFunctionCapabilities(u"getPython"_ustr));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), xCapabilities->getFunctionCapabilities(u"getOther"_ustr));
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_getPyReturnsVolatile)

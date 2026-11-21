@@ -17,6 +17,7 @@
 #include <com/sun/star/document/XDocumentProperties.hpp>
 #include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <com/sun/star/lang/IllegalArgumentException.hpp>
+#include <org/collaboraoffice/sheet/AddInFunctionCapability.hpp>
 #include <cpo/uno/XComponentContext.hpp>
 #include <cpo/uno/XInterface.hpp>
 #include <cppuhelper/supportsservice.hxx>
@@ -231,6 +232,14 @@ ScaPythonComputeAddIn::getCompatibilityNames(const OUString& aProgrammaticName)
     else
         return {};
     return { aName };
+}
+
+sal_Int32 ScaPythonComputeAddIn::getFunctionCapabilities(const OUString& aProgrammaticName)
+{
+    // Error cells of a range or matrix argument reach Python as their error text.
+    if (aProgrammaticName == "getPy" || aProgrammaticName == "getPython")
+        return org::collaboraoffice::sheet::AddInFunctionCapability::ERRORS_AS_TEXT;
+    return 0;
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
