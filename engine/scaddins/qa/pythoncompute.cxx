@@ -138,6 +138,7 @@ struct TakenRequest
     std::string data;
     bool hasData = false;
     bool shared = false;
+    std::optional<std::string> initScript; // UTF-8; nothing if the document has none
 };
 
 std::vector<TakenRequest> g_aTaken;
@@ -159,6 +160,8 @@ int testRequestCb(void* /*userdata*/, const pythoncompute_request* pRequest)
     if (rTaken.hasData)
         rTaken.data.assign(pRequest->data, pRequest->dataLen);
     rTaken.shared = pRequest->shared != 0;
+    if (pRequest->initScript)
+        rTaken.initScript.emplace(pRequest->initScript, pRequest->initScriptLen);
     return 1;
 }
 
@@ -2774,6 +2777,213 @@ CPPUNIT_TEST_FIXTURE(Test, test_sessionConfigOverridesDocument)
         callPy(mxPy, "result='" + OUString::createFromAscii(pWord) + "'", {}, mxShared);
         CPPUNIT_ASSERT(!requestShared(takeLastEmit()));
     }
+}
+
+// Init script
+
+CPPUNIT_TEST_FIXTURE(Test, test_documentInitScript)
+{
+    // The document's PythonInitScript property, when it is a string that is not empty, goes in
+    // the request, in every session mode, and so is part of the key.
+    const rtl::Reference<FakeDocument> xPlain(new FakeDocument);
+    const rtl::Reference<FakeDocument> xScript(new FakeDocument);
+    xScript->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(u"import math"_ustr));
+    const rtl::Reference<FakeDocument> xOther(new FakeDocument);
+    xOther->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(u"import os"_ustr));
+    const rtl::Reference<FakeDocument> xEmpty(new FakeDocument);
+    xEmpty->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(OUString()));
+    const rtl::Reference<FakeDocument> xBool(new FakeDocument);
+    xBool->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(true));
+
+    for (int nSession : { 0, 1 })
+    {
+        pythoncompute_reset_for_tests();
+        setKitSession(nSession ? "document" : "isolated");
+
+        // No script: no document, no property, an empty string, or not a string. All are one
+        // key, the key of a call without a document.
+        uno::Reference<sheet::XVolatileResult> xPlainVol; // held, as Calc's listener holds it
+        for (const rtl::Reference<FakeDocument>& xDoc :
+             { rtl::Reference<FakeDocument>(), xPlain, xEmpty, xBool })
+        {
+            const uno::Reference<sheet::XVolatileResult> xVol
+                = callPy(mxPy, u"result=init"_ustr, {}, xDoc);
+            if (!xPlainVol.is())
+            {
+                xPlainVol = xVol;
+                const TakenRequest aTaken = takeLastEmit();
+                CPPUNIT_ASSERT(!aTaken.id.isEmpty());
+                CPPUNIT_ASSERT(!aTaken.initScript);
+                CPPUNIT_ASSERT_EQUAL(1, completeOk(aTaken.id, 1.0));
+            }
+            CPPUNIT_ASSERT_EQUAL(xPlainVol.get(), xVol.get());
+            CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+        }
+
+        // A script: a new key, and the request carries it.
+        const uno::Reference<sheet::XVolatileResult> xScriptVol
+            = callPy(mxPy, u"result=init"_ustr, {}, xScript);
+        CPPUNIT_ASSERT(xScriptVol.get() != xPlainVol.get());
+        CPPUNIT_ASSERT_EQUAL(std::string("import math"),
+                             takeLastEmit().initScript.value_or("(none)"));
+        CPPUNIT_ASSERT_EQUAL(xScriptVol.get(),
+                             callPy(mxPy, u"result=init"_ustr, {}, xScript).get());
+        CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+
+        // Another script: another key.
+        const uno::Reference<sheet::XVolatileResult> xOtherVol
+            = callPy(mxPy, u"result=init"_ustr, {}, xOther);
+        CPPUNIT_ASSERT(xOtherVol.get() != xScriptVol.get());
+        CPPUNIT_ASSERT(xOtherVol.get() != xPlainVol.get());
+        CPPUNIT_ASSERT_EQUAL(std::string("import os"),
+                             takeLastEmit().initScript.value_or("(none)"));
+    }
+
+    // A hard-recalc rerun of a cell with a script sends the script again.
+    const uno::Reference<sheet::XVolatileResult> xRerunVol
+        = callPy(mxPy, u"result=rerun"_ustr, {}, xScript);
+    CPPUNIT_ASSERT_EQUAL(1, completeOk(takeEmittedId(), 1.0));
+    const uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHard(
+        xRerunVol, uno::UNO_QUERY_THROW);
+    xHard->invalidateForHardRecalc(-1);
+    CPPUNIT_ASSERT_EQUAL(xRerunVol.get(),
+                         callPy(mxPy, u"result=rerun"_ustr, {}, xScript).get());
+    const TakenRequest aRerun = takeLastEmit();
+    CPPUNIT_ASSERT(!aRerun.id.isEmpty());
+    CPPUNIT_ASSERT_EQUAL(std::string("import math"), aRerun.initScript.value_or("(none)"));
+}
+
+CPPUNIT_TEST_FIXTURE(Test, test_documentInitScriptBytes)
+{
+    // The script is raw UTF-8 beside the code, the data JSON and the shared flag, none of which
+    // it changes.
+    const rtl::Reference<FakeDocument> xDoc(new FakeDocument);
+    xDoc->setUserProperty(u"PythonInitScript"_ustr,
+                          cpo::uno::Any(u"import math\nk = \"\u00e9\""_ustr));
+    xDoc->setUserProperty(u"PythonSharedSession"_ustr, cpo::uno::Any(true));
+    setKitSession("document");
+    callPy(mxPy, u"result=data"_ustr, { cpo::uno::Any(7.0) }, xDoc);
+    const TakenRequest aTaken = takeLastEmit();
+    CPPUNIT_ASSERT_EQUAL(std::string("import math\nk = \"\xC3\xA9\""),
+                         aTaken.initScript.value_or("(none)"));
+    CPPUNIT_ASSERT_EQUAL(std::string("result=data"), aTaken.code);
+    CPPUNIT_ASSERT_EQUAL(std::string("7"), aTaken.data);
+    CPPUNIT_ASSERT(requestShared(aTaken));
+}
+
+CPPUNIT_TEST_FIXTURE(Test, test_documentInitScriptCountsInPayload)
+{
+    // max_payload_bytes counts the init script with the code and the data: 20 + 11 + 1 bytes fit
+    // at 32, not at 31.
+    const rtl::Reference<FakeDocument> xDoc(new FakeDocument);
+    xDoc->setUserProperty(u"PythonInitScript"_ustr,
+                          cpo::uno::Any(u"import math\nk = \"\u00e9\""_ustr));
+    // The refused request is a transient error, cached until the retry time passes.
+    pythoncompute_set_retry_ms_for_tests(0);
+
+    // One byte under the total, nothing is queued.
+    pythoncompute_set_max_payload_bytes(31);
+    callPy(mxPy, u"result=data"_ustr, { cpo::uno::Any(7.0) }, xDoc);
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+
+    // At the total, the request is queued.
+    pythoncompute_set_max_payload_bytes(32);
+    callPy(mxPy, u"result=data"_ustr, { cpo::uno::Any(7.0) }, xDoc);
+    CPPUNIT_ASSERT_EQUAL(1, pythoncompute_queued_count_for_tests());
+}
+
+CPPUNIT_TEST_FIXTURE(Test, test_documentInitScriptCacheKey)
+{
+    // A NUL in the code cannot stand in for the shared flag: code "a\0" with no data, isolated,
+    // and code "a" with no data, shared, are two keys and two requests.
+    setKitSession("document");
+    const rtl::Reference<FakeDocument> xIsolated(new FakeDocument);
+    xIsolated->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(u"import math"_ustr));
+    const rtl::Reference<FakeDocument> xShared(new FakeDocument);
+    xShared->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(u"import math"_ustr));
+    xShared->setUserProperty(u"PythonSharedSession"_ustr, cpo::uno::Any(true));
+    const uno::Reference<sheet::XVolatileResult> xCodeNul
+        = callPy(mxPy, u"a\0"_ustr, {}, xIsolated);
+    CPPUNIT_ASSERT(!requestShared(takeLastEmit()));
+    const uno::Reference<sheet::XVolatileResult> xSharedPlain
+        = callPy(mxPy, u"a"_ustr, {}, xShared);
+    CPPUNIT_ASSERT(xSharedPlain.get() != xCodeNul.get());
+    CPPUNIT_ASSERT(requestShared(takeLastEmit()));
+
+    // Passes with a key that puts the script's length in front of it; guards against hashing
+    // the script and the code as one run of bytes.
+    const rtl::Reference<FakeDocument> xAb(new FakeDocument);
+    xAb->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(u"ab"_ustr));
+    const rtl::Reference<FakeDocument> xA(new FakeDocument);
+    xA->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(u"a"_ustr));
+    const uno::Reference<sheet::XVolatileResult> xAbC = callPy(mxPy, u"c"_ustr, {}, xAb);
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+    CPPUNIT_ASSERT(callPy(mxPy, u"bc"_ustr, {}, xA).get() != xAbC.get());
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+}
+
+// Error cases: init script limits
+
+CPPUNIT_TEST_FIXTURE(Test, test_documentInitScriptOverCap)
+{
+    // PythonInitScript is capped at 65536 UTF-8 bytes. Over it, nothing is queued and the cell
+    // finishes with #VALUE! and a non-empty reason. Exactly at the cap still runs; the cap is
+    // independent of max_payload_bytes.
+    const rtl::Reference<FakeDocument> xOver(new FakeDocument);
+    xOver->setUserProperty(u"PythonInitScript"_ustr,
+                           cpo::uno::Any(OUString::createFromAscii(std::string(65537, 'a'))));
+    const uno::Reference<sheet::XVolatileResult> xOverVol
+        = callPy(mxPy, u"result=over"_ustr, {}, xOver);
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+    rtl::Reference<CapturingResultListener> xListener(new CapturingResultListener);
+    xOverVol->addResultListener(xListener);
+    double fError = 0.0;
+    CPPUNIT_ASSERT(xListener->last() >>= fError);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fError));
+    CPPUNIT_ASSERT(!detailOf(xOverVol).Reason.isEmpty());
+    CPPUNIT_ASSERT(!isPendingNow(xOverVol));
+
+    // Sheet-0 hard recalc reuses the volatile and defers its #VALUE! notification without
+    // queueing a request.
+    const uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHardOver(
+        xOverVol, uno::UNO_QUERY_THROW);
+    xHardOver->invalidateForHardRecalc(0);
+    CPPUNIT_ASSERT_EQUAL(xOverVol.get(), callPy(mxPy, u"result=over"_ustr, {}, xOver).get());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xListener->count());
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xListener->count());
+    fError = 0.0;
+    CPPUNIT_ASSERT(xListener->last() >>= fError);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fError));
+    CPPUNIT_ASSERT(!detailOf(xOverVol).Reason.isEmpty());
+    CPPUNIT_ASSERT(!isPendingNow(xOverVol));
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+
+    // The cap counts UTF-8 bytes: 32769 two-byte characters are over it.
+    const std::u16string aWide(32769, u'é');
+    const rtl::Reference<FakeDocument> xWide(new FakeDocument);
+    xWide->setUserProperty(u"PythonInitScript"_ustr,
+                           cpo::uno::Any(OUString(std::u16string_view(aWide))));
+    const uno::Reference<sheet::XVolatileResult> xWideVol
+        = callPy(mxPy, u"result=wide"_ustr, {}, xWide);
+    CPPUNIT_ASSERT(takeLastEmit().id.isEmpty());
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+    rtl::Reference<CapturingResultListener> xWideListener(new CapturingResultListener);
+    xWideVol->addResultListener(xWideListener);
+    double fWideError = 0.0;
+    CPPUNIT_ASSERT(xWideListener->last() >>= fWideError);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fWideError));
+    CPPUNIT_ASSERT(!detailOf(xWideVol).Reason.isEmpty());
+    CPPUNIT_ASSERT(!isPendingNow(xWideVol));
+
+    // Exactly at the cap the request goes.
+    const rtl::Reference<FakeDocument> xAtCap(new FakeDocument);
+    xAtCap->setUserProperty(u"PythonInitScript"_ustr,
+                            cpo::uno::Any(OUString::createFromAscii(std::string(65536, 'a'))));
+    callPy(mxPy, u"result=atcap"_ustr, {}, xAtCap);
+    CPPUNIT_ASSERT_EQUAL(1, pythoncompute_queued_count_for_tests());
+    CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
 }
 
 // Build an ok reply for request "1" with data_b64 entries aImages and optional number oResult.

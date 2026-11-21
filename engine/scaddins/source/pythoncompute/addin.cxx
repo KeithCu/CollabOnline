@@ -32,6 +32,8 @@ constexpr OUString ADDIN_SERVICE = u"com.sun.star.sheet.AddIn"_ustr;
 constexpr OUString MY_SERVICE = u"org.collaboraoffice.sheet.addin.PythonComputeFunctions"_ustr;
 // User-defined document property opting the document into a shared session.
 constexpr OUString SHARED_SESSION_PROPERTY = u"PythonSharedSession"_ustr;
+/// User-defined document property: Python code the service runs before each =PY() cell.
+constexpr OUString INIT_SCRIPT_PROPERTY = u"PythonInitScript"_ustr;
 
 namespace
 {
@@ -67,6 +69,15 @@ bool documentAsksSharedSession(const uno::Reference<beans::XPropertySet>& xUser)
 {
     bool bShared = false;
     return (userProperty(xUser, SHARED_SESSION_PROPERTY) >>= bShared) && bShared;
+}
+
+/** The document's init script: its user-defined property PythonInitScript when that is a string,
+    else empty (no script). */
+OUString documentInitScript(const uno::Reference<beans::XPropertySet>& xUser)
+{
+    OUString aScript;
+    userProperty(xUser, INIT_SCRIPT_PROPERTY) >>= aScript;
+    return aScript;
 }
 } // namespace
 
@@ -104,11 +115,11 @@ cpo::uno::Any ScaPythonComputeAddIn::getPy(const css::table::CellAddress& rCalle
     rtl::Reference<PythonComputeVolatileResult> xVol;
     try
     {
+        const uno::Reference<beans::XPropertySet> xUser = documentUserProperties(xCaller);
         // coolwsd enforces the session mode and creates the session. The document only requests it.
         const bool bShared
-            = sessionConfig() == SessionConfig::Document
-              && documentAsksSharedSession(documentUserProperties(xCaller));
-        xVol = startCompute(rCallerCell, aCode, aData, bShared);
+            = sessionConfig() == SessionConfig::Document && documentAsksSharedSession(xUser);
+        xVol = startCompute(rCallerCell, aCode, aData, bShared, documentInitScript(xUser));
     }
     catch (...)
     {

@@ -33,6 +33,7 @@
 #include <boost/property_tree/ptree.hpp>
 #include <com/sun/star/beans/PropertyAttribute.hpp>
 #include <com/sun/star/beans/XPropertyContainer.hpp>
+#include <com/sun/star/beans/XPropertySet.hpp>
 #include <com/sun/star/document/XDocumentProperties.hpp>
 #include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <formula/errorcodes.hxx>
@@ -156,6 +157,7 @@ struct CollectedRequest
     std::string id;
     std::string code;
     std::string data; // empty if the call has no data argument
+    std::string initScript; // empty if the document has no init script
     bool shared = false;
 };
 
@@ -169,6 +171,8 @@ int collectRequest(void* pUserData, const pythoncompute_request* pRequest)
     rCollected.code.assign(pRequest->code, pRequest->codeLen);
     if (pRequest->data)
         rCollected.data.assign(pRequest->data, pRequest->dataLen);
+    if (pRequest->initScript)
+        rCollected.initScript.assign(pRequest->initScript, pRequest->initScriptLen);
     rCollected.shared = pRequest->shared != 0;
     return 1;
 }
@@ -1731,6 +1735,353 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorArguments)
     CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
     CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(aB4));
     CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aB4));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Init script and session property changes
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeInitScript)
+{
+    // The PythonInitScript property goes in every =PY() request. A change schedules one rerun
+    // of only the =PY() cells (leaving unrelated formulas clean) after the event burst settles,
+    // and removing the property is a change too. In a shared session a cell that already took its
+    // finished result runs again whenever it is recalculated, so any rerun the property events
+    // cause is a request.
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // A1 runs once with no script; the settled cell sends nothing more. B1 uses no Python and
+    // holds a planted result that only a forced recalculation replaces.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aB1(1, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    m_pDoc->SetString(aB1, u"=1+1"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string(), aRequests.back().initScript);
+    answerPython(aRequests.back(), 1.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(aB1));
+    m_pDoc->GetFormulaCell(aB1)->SetResultDouble(999.0);
+    CPPUNIT_ASSERT_EQUAL(999.0, m_pDoc->GetValue(aB1));
+
+    cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+        m_xDocShell->SfxObjectShell::GetModel(), cpo::uno::UNO_QUERY_THROW);
+    const cpo::uno::Reference<css::beans::XPropertyContainer> xUser
+        = xSupplier->getDocumentProperties()->getUserDefinedProperties();
+
+    // A new script: one deferred recalculation carries it; B1 is not recalculated.
+    xUser->addProperty(u"PythonInitScript"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                       cpo::uno::Any(u"import math"_ustr));
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string("import math"), aRequests.front().initScript);
+    CPPUNIT_ASSERT_EQUAL(999.0, m_pDoc->GetValue(aB1));
+    answerPython(aRequests.front(), 2.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(999.0, m_pDoc->GetValue(aB1));
+
+    // Removing it recalculates once without the script.
+    xUser->removeProperty(u"PythonInitScript"_ustr);
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string(), aRequests.front().initScript);
+    answerPython(aRequests.front(), 3.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(3.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(999.0, m_pDoc->GetValue(aB1));
+
+    // Adding the same text back is a change from absent: one recalculation carries it.
+    xUser->addProperty(u"PythonInitScript"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                       cpo::uno::Any(u"import math"_ustr));
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string("import math"), aRequests.front().initScript);
+    answerPython(aRequests.front(), 4.0);
+    m_pDoc->CalcFormulaTree();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(4.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT_EQUAL(999.0, m_pDoc->GetValue(aB1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeInitScriptKeepsSharedSession)
+{
+    // The Properties dialog removes every custom property and adds them back by name, so
+    // PythonInitScript returns before PythonSharedSession. The cells end up running in the
+    // session the document asks for, with the new script. Also pins that sc and scaddins match
+    // on both property names.
+    PythonComputeScope aScope;
+    setKitSession("document");
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+        m_xDocShell->SfxObjectShell::GetModel(), cpo::uno::UNO_QUERY_THROW);
+    const cpo::uno::Reference<css::beans::XPropertyContainer> xUser
+        = xSupplier->getDocumentProperties()->getUserDefinedProperties();
+
+    // Both properties settle before the cell exists; A1 then runs once, shared, and the settled
+    // cell sends nothing more.
+    xUser->addProperty(u"PythonSharedSession"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                       cpo::uno::Any(true));
+    xUser->addProperty(u"PythonInitScript"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                       cpo::uno::Any(u"import math"_ustr));
+    Scheduler::ProcessEventsToIdle(); // settle the two additions before the cell exists
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT(aRequests.back().shared);
+    answerPython(aRequests.back(), 1.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+
+    // The dialog's OK, with values unchanged or with a new script.
+    const auto applyDialog = [&xUser](const OUString& rScript) {
+        xUser->removeProperty(u"PythonInitScript"_ustr);
+        xUser->removeProperty(u"PythonSharedSession"_ustr);
+        xUser->addProperty(u"PythonInitScript"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                           cpo::uno::Any(rScript));
+        xUser->addProperty(u"PythonSharedSession"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                           cpo::uno::Any(true));
+    };
+
+    // Nothing changed: the burst settles with no recalculation.
+    applyDialog(u"import math"_ustr);
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+
+    // A new script: exactly one recalculation, shared, carrying it.
+    applyDialog(u"import os"_ustr);
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT(aRequests.front().shared);
+    CPPUNIT_ASSERT_EQUAL(std::string("import os"), aRequests.front().initScript);
+    answerPython(aRequests.front(), 2.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+
+    // Removing PythonSharedSession triggers one recalculation and switches back to isolated while
+    // keeping the init script.
+    xUser->removeProperty(u"PythonSharedSession"_ustr);
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT(!aRequests.front().shared);
+    CPPUNIT_ASSERT_EQUAL(std::string("import os"), aRequests.front().initScript);
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedSessionChangeRecalcsOnce)
+{
+    // Document mode: PythonSharedSession absent -> true runs every =PY() cell once in the shared
+    // session; true -> false runs each once without it. A property change schedules one
+    // recalculation, not one per event.
+    PythonComputeScope aScope;
+    setKitSession("document");
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, false);
+    std::vector<CollectedRequest> aRequests;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aA2(0, 1, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    m_pDoc->SetString(aA2, u"=PY(\"result=2\")"_ustr);
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests)); // no calculation yet
+
+    cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+        m_xDocShell->SfxObjectShell::GetModel(), cpo::uno::UNO_QUERY_THROW);
+    const cpo::uno::Reference<css::beans::XPropertyContainer> xUser
+        = xSupplier->getDocumentProperties()->getUserDefinedProperties();
+
+    // Asking for the shared session: both cells run once, shared.
+    xUser->addProperty(u"PythonSharedSession"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                       cpo::uno::Any(true));
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests));
+    for (const CollectedRequest& rRequest : aRequests)
+    {
+        CPPUNIT_ASSERT(rRequest.shared);
+        answerPython(rRequest, rRequest.code.find("result=1") != std::string::npos ? 1.0 : 2.0);
+    }
+
+    // Withdrawing it: both run once more, isolated.
+    const cpo::uno::Reference<css::beans::XPropertySet> xUserSet(xUser,
+                                                                 cpo::uno::UNO_QUERY_THROW);
+    xUserSet->setPropertyValue(u"PythonSharedSession"_ustr, cpo::uno::Any(false));
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests));
+    for (const CollectedRequest& rRequest : aRequests)
+    {
+        CPPUNIT_ASSERT(!rRequest.shared);
+        answerPython(rRequest, rRequest.code.find("result=1") != std::string::npos ? 1.0 : 2.0);
+    }
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Error cases: deferred or ignored property changes
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeInitScriptDeferredKeepsBaseline)
+{
+    // A change the idle sees during an undo action, a recalculation or an interpretation sends
+    // nothing, then or when that ends. The next property change, here an unrelated one, still
+    // sees it and runs the cell once with the new script.
+    PythonComputeScope aScope;
+    setKitSession("document");
+    addPythonSharedSessionProperty(*m_xDocShell);
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // A1 runs once with no script; the settled cell sends nothing more.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    answerPython(aRequests.back(), 1.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+
+    cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+        m_xDocShell->SfxObjectShell::GetModel(), cpo::uno::UNO_QUERY_THROW);
+    const cpo::uno::Reference<css::beans::XPropertyContainer> xUser
+        = xSupplier->getDocumentProperties()->getUserDefinedProperties();
+    const cpo::uno::Reference<css::beans::XPropertySet> xUserSet(xUser,
+                                                                 cpo::uno::UNO_QUERY_THROW);
+
+    struct InUndoGuard
+    {
+        explicit InUndoGuard(ScDocShell& rShell) : mrShell(rShell) { mrShell.SetInUndo(true); }
+        ~InUndoGuard() { mrShell.SetInUndo(false); }
+        ScDocShell& mrShell;
+    };
+    struct InterpretGuard
+    {
+        explicit InterpretGuard(ScDocument& rDoc) : mrDoc(rDoc) { mrDoc.IncInterpretLevel(); }
+        ~InterpretGuard() { mrDoc.DecInterpretLevel(); }
+        ScDocument& mrDoc;
+    };
+
+    // After the deferred change: nothing is sent, and an unrelated property sends it once.
+    const auto checkAppliedByNextChange
+        = [&](const OUString& rOther, const std::string& rScript, double fResult) {
+              Scheduler::ProcessEventsToIdle();
+              aRequests.clear();
+              CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+              xUser->addProperty(rOther, css::beans::PropertyAttribute::REMOVABLE,
+                                 cpo::uno::Any(true));
+              Scheduler::ProcessEventsToIdle();
+              CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+              CPPUNIT_ASSERT_EQUAL(rScript, aRequests.front().initScript);
+              answerPython(aRequests.front(), fResult);
+              m_pDoc->CalcAll();
+              CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+          };
+
+    // During an undo action the idle leaves the baseline, so nothing is sent; the next property
+    // change applies it.
+    {
+        InUndoGuard aInUndo(*m_xDocShell);
+        xUser->addProperty(u"PythonInitScript"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                           cpo::uno::Any(u"import math"_ustr));
+        Scheduler::ProcessEventsToIdle();
+        CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    }
+    checkAppliedByNextChange(u"OtherUndo"_ustr, "import math", 2.0);
+    CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(aA1));
+
+    // During a document recalculation the same: nothing is sent; the next property change
+    // applies it.
+    {
+        ScDocShellRecalcGuard aRecalc(*m_pDoc);
+        xUserSet->setPropertyValue(u"PythonInitScript"_ustr, cpo::uno::Any(u"import os"_ustr));
+        Scheduler::ProcessEventsToIdle();
+        CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    }
+    checkAppliedByNextChange(u"OtherRecalc"_ustr, "import os", 3.0);
+    CPPUNIT_ASSERT_EQUAL(3.0, m_pDoc->GetValue(aA1));
+
+    // During an interpretation the same: nothing is sent; the next property change applies it.
+    {
+        InterpretGuard aInterpret(*m_pDoc);
+        xUserSet->setPropertyValue(u"PythonInitScript"_ustr, cpo::uno::Any(u"import re"_ustr));
+        Scheduler::ProcessEventsToIdle();
+        CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    }
+    checkAppliedByNextChange(u"OtherInterpret"_ustr, "import re", 4.0);
+    CPPUNIT_ASSERT_EQUAL(4.0, m_pDoc->GetValue(aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeSharedSessionIgnoredOutsideDocumentMode)
+{
+    // Control: in isolated mode the AddIn ignores PythonSharedSession, so changing only it hits
+    // the cached result and sends no request; changing PythonInitScript still sends an isolated
+    // request.
+    PythonComputeScope aScope;
+    setKitSession("isolated");
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    std::vector<CollectedRequest> aRequests;
+
+    // A1 runs once with no script; the settled cell sends nothing more.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"result=1\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT(!aRequests.front().shared);
+    answerPython(aRequests.front(), 1.0);
+    m_pDoc->CalcAll();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aA1));
+
+    cpo::uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+        m_xDocShell->SfxObjectShell::GetModel(), cpo::uno::UNO_QUERY_THROW);
+    const cpo::uno::Reference<css::beans::XPropertyContainer> xUser
+        = xSupplier->getDocumentProperties()->getUserDefinedProperties();
+
+    // In isolated mode PythonSharedSession does not change the request key, so nothing is queued.
+    xUser->addProperty(u"PythonSharedSession"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                       cpo::uno::Any(true));
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aA1));
+
+    // PythonInitScript applies in every session mode, so adding it sends one isolated request.
+    xUser->addProperty(u"PythonInitScript"_ustr, css::beans::PropertyAttribute::REMOVABLE,
+                       cpo::uno::Any(u"import math"_ustr));
+    Scheduler::ProcessEventsToIdle();
+    aRequests.clear();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT(!aRequests.front().shared);
+    CPPUNIT_ASSERT_EQUAL(std::string("import math"), aRequests.front().initScript);
+    answerPython(aRequests.front(), 2.0);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(aA1));
 
     m_pDoc->DeleteTab(0);
 }

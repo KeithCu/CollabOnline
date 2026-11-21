@@ -63,6 +63,8 @@
 #include <chgviset.hxx>
 #include <com/sun/star/awt/Key.hpp>
 #include <com/sun/star/awt/KeyModifier.hpp>
+#include <com/sun/star/beans/XPropertySet.hpp>
+#include <com/sun/star/beans/XPropertySetInfo.hpp>
 #include <com/sun/star/container/XContentEnumerationAccess.hpp>
 #include <com/sun/star/document/UpdateDocMode.hpp>
 #include <com/sun/star/script/vba/VBAEventId.hpp>
@@ -399,6 +401,87 @@ void ScDocShell::AfterXMLLoading(bool bRet)
     }
 
     m_pDocument->EnableIdle(true);
+}
+
+#if HAVE_FEATURE_PYTHON_COMPUTE
+namespace {
+
+/// User-defined document properties that =PY() requests depend on.
+constexpr OUString PYTHON_INIT_SCRIPT = u"PythonInitScript"_ustr;
+constexpr OUString PYTHON_SHARED_SESSION = u"PythonSharedSession"_ustr;
+
+/** The value of the document's user-defined property rName, or void when it has none. */
+uno::Any pythonUserProperty(const SfxObjectShell& rShell, const OUString& rName)
+{
+    try
+    {
+        const uno::Reference<beans::XPropertySet> xUser(
+            rShell.getDocProperties()->getUserDefinedProperties(), uno::UNO_QUERY);
+        if (!xUser.is())
+            return {};
+        const uno::Reference<beans::XPropertySetInfo> xInfo = xUser->getPropertySetInfo();
+        if (xInfo.is() && xInfo->hasPropertyByName(rName))
+            return xUser->getPropertyValue(rName);
+    }
+    catch (const uno::Exception&)
+    {
+        TOOLS_WARN_EXCEPTION("sc", "ScDocShell: " << rName);
+    }
+    return {};
+}
+
+/** The values the AddIn would send: an absent script or one that is not a string is empty; an
+    absent PythonSharedSession or one that is not boolean true is false. */
+struct PythonProperties
+{
+    OUString aScript;
+    bool bShared = false;
+};
+
+PythonProperties currentPythonProperties(const SfxObjectShell& rShell)
+{
+    PythonProperties aProps;
+    pythonUserProperty(rShell, PYTHON_INIT_SCRIPT) >>= aProps.aScript;
+    pythonUserProperty(rShell, PYTHON_SHARED_SESSION) >>= aProps.bShared;
+    return aProps;
+}
+
+}
+#endif
+
+void ScDocShell::DoFlushDocInfo()
+{
+#if HAVE_FEATURE_PYTHON_COMPUTE
+    // The Properties dialog removes every custom property and adds them back by name, one event
+    // each. Wait for the burst to settle, then rerun the =PY() cells once with the final values.
+    const PythonProperties aProps = currentPythonProperties(*this);
+    if (aProps.aScript == m_aPythonInitScript && aProps.bShared == m_bPythonSharedSession)
+        return;
+    m_aPythonRecalcIdle.Start();
+#endif
+}
+
+IMPL_LINK_NOARG(ScDocShell, PythonRecalcIdleHdl, Timer*, void)
+{
+#if HAVE_FEATURE_PYTHON_COMPUTE
+    const PythonProperties aProps = currentPythonProperties(*this);
+    if (aProps.aScript == m_aPythonInitScript && aProps.bShared == m_bPythonSharedSession)
+        return;
+    // Leave the baseline alone during a calculation or an undo action: the change applies at the
+    // next property change, or to a cell when it next recalculates.
+    if (m_pDocument->IsInInterpreter() || m_pDocument->IsInDocShellRecalc() || IsInUndo())
+        return;
+    m_aPythonInitScript = aProps.aScript;
+    m_bPythonSharedSession = aProps.bShared;
+    // As Reset Python Session: run only the cells that call the Python add-in again, and the
+    // formulas their new results dirty.
+    ScDocShellRecalcGuard aGuard(*m_pDocument);
+    if (!m_pDocument->SetAddInCellsDirty(
+            u"org.collaboraoffice.sheet.addin.PythonComputeFunctions"))
+        return;
+    m_pDocument->CalcFormulaTree(false, false, false);
+    UpdateAfterRecalc(GetBestViewShell());
+#endif
 }
 
 namespace {
@@ -764,6 +847,14 @@ void ScDocShell::Notify( SfxBroadcaster&, const SfxHint& rHint )
         {
             case SfxEventHintId::LoadFinished:
                 {
+#if HAVE_FEATURE_PYTHON_COMPUTE
+                    // The cells of a loaded document run with its stored properties; only a
+                    // change runs them again.
+                    m_aPythonRecalcIdle.Stop();
+                    const PythonProperties aProps = currentPythonProperties(*this);
+                    m_aPythonInitScript = aProps.aScript;
+                    m_bPythonSharedSession = aProps.bShared;
+#endif
 #if HAVE_FEATURE_MULTIUSER_ENVIRONMENT
                     // the readonly documents should not be opened in shared mode
                     // shared mode needs a sharing control file and a temp file that outlive the
@@ -3190,6 +3281,10 @@ ScDocShell::ScDocShell( const SfxModelFlags i_nSfxCreationFlags, const std::shar
 
     m_pDocFunc = CreateDocFunc();
 
+#if HAVE_FEATURE_PYTHON_COMPUTE
+    m_aPythonRecalcIdle.SetInvokeHandler(LINK(this, ScDocShell, PythonRecalcIdleHdl));
+#endif
+
     //  SetBaseModel needs exception handling
     ScModelObj::CreateAndSet( this );
 
@@ -3211,6 +3306,9 @@ ScModelObj* ScDocShell::GetModel() const
 
 ScDocShell::~ScDocShell()
 {
+#if HAVE_FEATURE_PYTHON_COMPUTE
+    m_aPythonRecalcIdle.Stop();
+#endif
     ResetDrawObjectShell(); // If the Drawing Layer still tries to access it, access it
 
     SfxStyleSheetPool* pStlPool = m_pDocument->GetStyleSheetPool();

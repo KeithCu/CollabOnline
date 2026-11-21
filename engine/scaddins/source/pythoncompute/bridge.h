@@ -50,6 +50,8 @@ struct pythoncompute_request
     const char* data; /**< JSON, or null when no data argument was passed */
     int32_t dataLen;
     int32_t shared; /**< 1 if the call asks for the document's shared session, else 0 */
+    const char* initScript; /**< raw UTF-8; null if the document has no init script */
+    int32_t initScriptLen;
 };
 
 /**
@@ -64,7 +66,7 @@ typedef int (*pythoncompute_request_fn)(void* userdata,
 /** Installed by the kit once; may be called again with the same or a new function. */
 SAL_DLLPUBLIC_EXPORT void pythoncompute_set_wakeup(pythoncompute_wakeup_fn fn);
 
-/** Set the max accepted request size in code plus data bytes
+/** Set the max accepted request size in code, init script and data bytes
  *  (security.python_compute.max_payload_bytes). */
 SAL_DLLPUBLIC_EXPORT void pythoncompute_set_max_payload_bytes(int64_t nBytes);
 
@@ -84,7 +86,8 @@ SAL_DLLPUBLIC_EXPORT int pythoncompute_take_session_reset();
 
 /**
  * Take queued requests under SolarMutex, release it, and pass each to fn up to the hand-off
- * budget (at least one). Requeue rejected requests in order and return the delivered count.
+ * budget (at least one), counting code, init script and data bytes. Requeue rejected requests in
+ * order and return the delivered count.
  */
 SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_request_fn fn, void* userdata);
 

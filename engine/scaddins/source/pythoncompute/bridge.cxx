@@ -41,7 +41,7 @@ using namespace cpo;
 using namespace co::pythoncompute;
 
 // The kit mirrors this struct as ComputeRequest in Online's kit/PythonComputeEmitter.cpp.
-static_assert(sizeof(pythoncompute_request) == 5 * sizeof(const char*) + 2 * sizeof(int32_t),
+static_assert(sizeof(pythoncompute_request) == 7 * sizeof(const char*) + 2 * sizeof(int32_t),
               "pythoncompute_request must match ComputeRequest in the kit");
 static_assert(offsetof(pythoncompute_request, id) == 0,
               "pythoncompute_request::id must match the kit's ComputeRequest");
@@ -57,6 +57,12 @@ static_assert(offsetof(pythoncompute_request, dataLen) == 5 * sizeof(const char*
               "pythoncompute_request::dataLen must match the kit's ComputeRequest");
 static_assert(offsetof(pythoncompute_request, shared) == 5 * sizeof(const char*) + sizeof(int32_t),
               "pythoncompute_request::shared must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, initScript)
+                  == 5 * sizeof(const char*) + 2 * sizeof(int32_t),
+              "pythoncompute_request::initScript must match the kit's ComputeRequest");
+static_assert(offsetof(pythoncompute_request, initScriptLen)
+                  == 6 * sizeof(const char*) + 2 * sizeof(int32_t),
+              "pythoncompute_request::initScriptLen must match the kit's ComputeRequest");
 
 namespace
 {
@@ -66,17 +72,23 @@ using VolRef = rtl::Reference<PythonComputeVolatileResult>;
 // Minimum time a transient error stays shown before a recalc may resend the request.
 // Avoids a finish -> modified -> recalc -> request storm.
 constexpr sal_Int32 kRetryAfterMs = 30000;
-// Hand-off budget in units of max_payload_bytes, counting code, data, and overhead per request.
-// Excess requests wait as #BUSY! without failing and drain as results arrive. The first
-// request always goes.
+// Hand-off budget in units of max_payload_bytes, counting code, init script, data, and overhead
+// per request. Excess requests wait as #BUSY! without failing and drain as results arrive. The
+// first request always goes.
 constexpr sal_Int64 kHandedOffPayloads = 16;
 // Kit memory backstop (units of max_payload_bytes, floored at kMinHeldBytes) for all pending
-// requests, waiting or handed off. Past it, new requests return a transient error (retried
-// after kRetryAfterMs). The sole pending request is never refused.
+// requests, waiting or handed off, counting code, init script, data, and overhead. Past it, new
+// requests return a transient error (retried after kRetryAfterMs). The sole pending request is
+// never refused.
 constexpr sal_Int64 kHeldPayloads = 4 * kHandedOffPayloads;
 constexpr sal_Int64 kMinHeldBytes = sal_Int64(1) << 30;
 /** Default for security.python_compute.max_payload_bytes; the kit passes the real value. */
 constexpr sal_Int64 kDefaultMaxPayloadBytes = 16 * 1024 * 1024;
+
+/** Cap on a document's PythonInitScript, in UTF-8 bytes of the script text. It is independent of
+ *  max_payload_bytes: an oversized script is a document error, not a request that is temporarily
+ *  too large. */
+constexpr sal_Int32 kMaxInitScriptBytes = 65536;
 
 struct CacheEntry
 {
@@ -111,7 +123,7 @@ struct PendingEntry
 {
     VolRef xVolatile;
     std::string cacheKey;
-    sal_Int64 nBytes = 0; ///< code and data bytes plus kRequestOverheadBytes
+    sal_Int64 nBytes = 0; ///< code, init script and data bytes plus kRequestOverheadBytes
     bool bHandedOff = false; ///< the kit holds it (counted in nHandedOffBytes)
 };
 
@@ -119,6 +131,7 @@ struct OutItem
 {
     OUString idKey;
     std::string code; // UTF-8
+    std::string initScript; // UTF-8, empty when the document has none
     std::string data; // JSON, empty when call has no data
     bool bShared = false; // asks for the document's shared session
 };
@@ -161,20 +174,24 @@ sal_Int64 payloadBudget(const BridgeState& s, sal_Int64 nPayloads)
     return s.nMaxPayloadBytes * nPayloads;
 }
 
-// Hash fixed-width rCell coordinates, code, NUL, dataJson, and a trailing NUL when bShared
-// is true. JSON contains no NUL, separating code from dataJson and distinguishing shared
-// requests.
+// Hash fixed-width rCell coordinates, then initScript, code and dataJson each prefixed with its
+// length, then a bShared byte. No field boundary can collide, even with embedded NUL bytes.
 std::string makeCacheKey(const css::table::CellAddress& rCell, std::string_view code,
-                         std::string_view dataJson, bool bShared)
+                         std::string_view initScript, std::string_view dataJson, bool bShared)
 {
     comphelper::Hash aHash(comphelper::HashType::SHA256);
     const sal_Int32 aCoords[3] = { rCell.Sheet, rCell.Column, rCell.Row };
     aHash.update(aCoords, sizeof(aCoords));
-    aHash.update(code.data(), code.size());
-    aHash.update("", 1);
-    aHash.update(dataJson.data(), dataJson.size());
-    if (bShared)
-        aHash.update("", 1);
+    const auto updateField = [&aHash](std::string_view s) {
+        const sal_uInt64 nLen = s.size();
+        aHash.update(&nLen, sizeof(nLen));
+        aHash.update(s.data(), s.size());
+    };
+    updateField(initScript);
+    updateField(code);
+    updateField(dataJson);
+    const sal_uInt8 nShared = bShared ? 1 : 0;
+    aHash.update(&nShared, sizeof(nShared));
     return comphelper::hashToString(aHash.finalize());
 }
 
@@ -419,8 +436,10 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_re
         while (!s.aOutbox.empty())
         {
             const OutItem& rItem = s.aOutbox.front();
-            const sal_Int64 nSize = static_cast<sal_Int64>(rItem.code.size() + rItem.data.size())
-                                    + kRequestOverheadBytes;
+            const sal_Int64 nSize
+                = static_cast<sal_Int64>(rItem.code.size() + rItem.initScript.size()
+                                         + rItem.data.size())
+                  + kRequestOverheadBytes;
             if (s.nHandedOffBytes > 0 && nSize > nBudget - s.nHandedOffBytes)
                 break;
             auto it = s.aPending.find(rItem.idKey);
@@ -450,9 +469,12 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_take_requests(pythoncompute_re
                 static_cast<int32_t>(itRest->code.size()),
                 itRest->data.empty() ? nullptr : itRest->data.data(),
                 static_cast<int32_t>(itRest->data.size()),
-                itRest->bShared ? 1 : 0
+                itRest->bShared ? 1 : 0,
+                itRest->initScript.empty() ? nullptr : itRest->initScript.data(),
+                static_cast<int32_t>(itRest->initScript.size())
             };
-            assert(aRequest.idLen >= 0 && aRequest.codeLen >= 0 && aRequest.dataLen >= 0);
+            assert(aRequest.idLen >= 0 && aRequest.codeLen >= 0 && aRequest.dataLen >= 0
+                   && aRequest.initScriptLen >= 0);
             nOk = fn(userdata, &aRequest);
         }
         catch (...)
@@ -662,15 +684,23 @@ void invalidateForHardRecalc(const PythonComputeVolatileResult* pVol, sal_Int16 
 }
 
 VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sCode,
-                    const cpo::uno::Sequence<cpo::uno::Any>& aData, bool bShared)
+                    const cpo::uno::Sequence<cpo::uno::Any>& aData, bool bShared,
+                    std::u16string_view sInitScript)
 {
     SolarMutexGuard aSolar;
     BridgeState& s = state();
 
     std::string code(OUStringToOString(sCode, RTL_TEXTENCODING_UTF8));
     std::string dataJson = buildDataJson(aData);
-    // "shared" is part of the key: switching the property makes the cell a new request.
-    const std::string cacheKey = makeCacheKey(rCell, code, dataJson, bShared);
+    // The AddIn checks the init-script cap once per call, before building or queueing a request.
+    // Absent and empty scripts are zero bytes and always fit.
+    const OString aInitScriptUtf8 = OUStringToOString(sInitScript, RTL_TEXTENCODING_UTF8);
+    const sal_Int32 nInitScriptBytes = aInitScriptUtf8.getLength();
+    const bool bInitScriptOverCap = nInitScriptBytes > kMaxInitScriptBytes;
+
+    // "shared" and the init script are part of the key: changing either property makes the cell
+    // a new request.
+    const std::string cacheKey = makeCacheKey(rCell, code, aInitScriptUtf8, dataJson, bShared);
     const auto now = Clock::now();
     // Set before load only by a brokering kit with python compute enabled.
     // Without it, return Blocked instead of leaving the cell #BUSY! forever.
@@ -712,9 +742,22 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
         return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
                               makeFormulaErrorAny(FormulaError::Blocked), CacheEntry::State::Ok);
 
-    // Size-check the code and data bytes, as coolwsd does. Transient: the kit may raise the cap
-    // after a load-time recalc (non-merged builds).
-    const sal_Int64 nBytes = static_cast<sal_Int64>(code.size() + dataJson.size());
+    if (bInitScriptOverCap)
+    {
+        SAL_INFO("scaddins.pythoncompute", "startCompute: PythonInitScript is "
+                                               << nInitScriptBytes << " UTF-8 bytes");
+        const OUString sWhy = "PythonInitScript is " + OUString::number(nInitScriptBytes)
+                              + " UTF-8 bytes; the limit is "
+                              + OUString::number(kMaxInitScriptBytes) + " bytes";
+        return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
+                              makeFormulaErrorAny(FormulaError::NoValue), CacheEntry::State::Error,
+                              bShared, makeDetail(sWhy));
+    }
+
+    // Size-check the code, init script and data bytes, as coolwsd does. Transient: the kit may
+    // raise the cap after a load-time recalc (non-merged builds).
+    const sal_Int64 nBytes = static_cast<sal_Int64>(
+        code.size() + static_cast<size_t>(nInitScriptBytes) + dataJson.size());
     if (nBytes > s.nMaxPayloadBytes)
     {
         SAL_INFO("scaddins.pythoncompute",
@@ -757,7 +800,8 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
     {
         s.aPending.emplace(sId, PendingEntry{ xVol, cacheKey, nHeldBytes });
         s.nHeldBytes += nHeldBytes;
-        s.aOutbox.push_back(OutItem{ sId, std::move(code), std::move(dataJson), bShared });
+        s.aOutbox.push_back(OutItem{ sId, std::move(code), std::string(aInitScriptUtf8),
+                                     std::move(dataJson), bShared });
         if (bReusing)
         {
             DeferredNotify* pSlot = queueDeferredNotifySlot(s, xVol);

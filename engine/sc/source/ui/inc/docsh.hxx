@@ -33,6 +33,7 @@
 #include <document.hxx>
 #include <shellids.hxx>
 #include <optutil.hxx>
+#include <vcl/idle.hxx>
 
 #include <chrono>
 #include <memory>
@@ -118,6 +119,15 @@ class SAL_DLLPUBLIC_RTTI ScDocShell final: public SfxObjectShell, public SfxList
 
     cpo::uno::Reference< ooo::vba::excel::XWorkbook> mxAutomationWorkbookObject;
 
+    /// The PythonInitScript and PythonSharedSession values that the =PY() cells last ran with:
+    /// those of the loaded document, or of the last property-triggered rerun.
+    OUString m_aPythonInitScript;
+    bool m_bPythonSharedSession = false;
+    /// One-shot: after a burst of property changes settles, rerun the =PY() cells once with their
+    /// final values.
+    Idle m_aPythonRecalcIdle{ "ScDocShell Python recalculation idle" };
+    DECL_LINK(PythonRecalcIdleHdl, Timer*, void);
+
     // Only used by Vba helper functions
     cpo::uno::Reference<css::script::vba::XVBAScriptListener>   m_xVBAListener;
     cpo::uno::Reference<css::datatransfer::XTransferable2>      m_xClipData;
@@ -174,6 +184,10 @@ class SAL_DLLPUBLIC_RTTI ScDocShell final: public SfxObjectShell, public SfxList
     std::unique_ptr<ScDocFunc> CreateDocFunc();
 
     virtual void Notify( SfxBroadcaster& rBC, const SfxHint& rHint ) override;
+
+    /// Runs the =PY() cells again when the document's PythonInitScript or PythonSharedSession
+    /// property changes.
+    void DoFlushDocInfo() override;
 
 public:
                     SFX_DECL_INTERFACE(SCID_DOC_SHELL)

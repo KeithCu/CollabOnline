@@ -20,27 +20,28 @@ off, on desktop, mobile, or an Online built without `--enable-python-compute`) t
 
 ```
 =PY(code; data?) → AddIn → XVolatileResult(Busy, shown as #BUSY!) + request in outbox → wakeup
-                 → (kit poll) take_requests: id, code, data?, shared → pythoncompute: frame (id, code, data?)
-                 → (wsd) multipart/form-data POST (meta, code, data?) → compute service
+                 → (kit poll) take_requests: id, code, init_script?, data?, shared → pythoncompute: frame (id, code, init_script?, data?)
+                 → (wsd) multipart/form-data POST (meta, code, init_script?, data?) → compute service
                  → pythoncomputeresult: (document-level) → complete → ResultEvent
 ```
 
 ### Wire format
 
 coolwsd POSTs each request as `multipart/form-data` with the parts `meta` (JSON: the request
-`id` and `timeout_ms`, from `timeout_secs`), `code` (the raw UTF-8 source) and, with a second
-argument, `data` (JSON). The reply is a JSON object with `status` and `result` or
-`error`, the latter with an optional `traceback`, and optionally `images[]`, whose entries hold
-`format` and `data_b64`; the AddIn ignores `format` and detects the format from the decoded bytes.
-`max_payload_bytes` caps the request (the bytes of `code` and `data`) and the result. The compute
-service of WriterAgent 0.8.79 or later accepts this POST and sends `images[]` with `data_b64`.
+`id` and `timeout_ms`, from `timeout_secs`), `code` (the raw UTF-8 source), for a document with
+an init script `init_script` (its raw UTF-8 source) and, with a second argument, `data` (JSON). The
+reply is a JSON object with `status` and `result` or `error`, the latter with an
+optional `traceback`, and optionally `images[]`, whose entries hold `format` and `data_b64`; the
+AddIn ignores `format` and detects the format from the decoded bytes. `max_payload_bytes` caps
+the request (the bytes of `code`, `init_script` and `data`) and the result. The compute service of
+WriterAgent 0.8.79 or later accepts this POST and sends `images[]` with `data_b64`.
 
-The AddIn hands the kit the id, code and data JSON as separate byte ranges
+The AddIn hands the kit the id, code, init script and data JSON as separate byte ranges
 (`pythoncompute_request`), and whether the call asks for the shared session. The kit sends one
-binary frame: the line `pythoncompute: id=<n> code=<n>[ data=<n>][ shared=1]`, with each part's
-length in bytes, then the parts in that order; `shared=1` has no part. coolwsd builds `meta` from
-the id and the `timeout_secs` it also waits on, and POSTs it first, then the other parts
-unchanged; a new part needs an entry in its `PYTHON_COMPUTE_PART_TYPES` and may need
+binary frame: the line `pythoncompute: id=<n> code=<n>[ init_script=<n>][ data=<n>][ shared=1]`,
+with each part's length in bytes, then the parts in that order; `shared=1` has no part. coolwsd
+builds `meta` from the id and the `timeout_secs` it also waits on, and POSTs it first, then the
+other parts unchanged; a new part needs an entry in its `PYTHON_COMPUTE_PART_TYPES` and may need
 `kRequestOverheadBytes` (`bridge.hxx`) raised.
 
 The kit finds the C API with `dlsym` (globally, or in the AddIn library for non-merged builds;
@@ -83,9 +84,9 @@ wakeup, which just queues a poll callback. `take_requests` moves the outbox out 
 
 **Identity:** Same `(cell, code, data)` returns the **same** `XVolatileResult` (AddIn.idl). A
 cache hit does not queue a new request. Cache keys are SHA-256 of the calling cell's
-`(sheet, col, row)` (or `(-1, -1, -1)` outside a document cell), the code, the data JSON, and
-whether the call asks for the shared session, so two cells with the same formula run
-independently.
+`(sheet, col, row)` (or `(-1, -1, -1)` outside a document cell), the init script, the code, the
+data JSON, and whether the call asks for the shared session, so two cells with the same formula
+run independently.
 
 **Shared session:** `security.python_compute.session` (which the kit exports in
 `COOL_PYTHON_COMPUTE_SESSION` at start) is `isolated` (the default: every cell runs alone) or
@@ -94,9 +95,12 @@ the boolean `true`, set under File > Properties > Custom Properties, run in one 
 xlsx keep the property; other documents run isolated). Calc passes a caller object exposing the
 document's properties as `caller` to `getPy` (empty when there is no document), and the
 AddIn reads the property from it on every `getPy` call (a few UNO queries and one property lookup
-per cell, in `document` mode only); a request that is shared says so (`shared=1` in the kit's
-frame), and that is part of its cache key. So changing the property takes effect for the cells
-calculated afterwards; Hard Recalculate applies it to all. A kit reads
+per cell, and a second lookup in `document` mode); a request that is shared says so (`shared=1` in
+the kit's frame), and that is part of its cache key. In `document` mode, setting the property to a
+new value or removing it reruns the document's `=PY()` / `=PYTHON()` cells once the Properties
+dialog's remove-and-add burst settles (`ScDocShell::DoFlushDocInfo`), so each runs again in the
+session it asks for; in `isolated` mode the property is ignored, so changing only it sends no
+request. A kit reads
 `security.python_compute.session` when it starts and coolwsd on each request, so switching to
 `document` needs new kits, while switching to `isolated` runs open documents isolated at once.
 coolwsd makes the session id and decides again: in `document` mode it shares a request only if it
@@ -104,6 +108,23 @@ says `shared=1`, and that can only select the document's own session. The per-do
 enforced by the kit's shared flag alone: coolwsd never reads the property, and a kit that asks
 wrongly can only share its own document's cells. An older AddIn that ignores
 `COOL_PYTHON_COMPUTE_SESSION` never asks, so its cells run isolated.
+
+**Init script:** a document's user-defined string property `PythonInitScript` (File > Properties >
+Custom Properties, type Text; ODS and xlsx keep it) is Python the service runs before the cells'
+code, once per namespace: once per script for isolated cells, which each get a copy of its
+namespace, and once for a shared session. It needs WriterAgent 0.9.5 or later. The AddIn reads it
+on every `getPy` call, in every session mode, and sends it as `init_script` (omitted when empty
+or not a string), which is part of the cache key; coolwsd forwards it as the `init_script` part.
+When a change settles, Calc marks only the document's `=PY()` / `=PYTHON()` cells dirty and
+recalculates them and the formulas their new results change, as Reset Python Session does, so a
+document without such cells recalculates nothing; removing the property also reruns them. The
+Properties dialog removes every custom property and adds them back by name on OK, and the deferred
+rerun sees the final values, not each intermediate one; a change it sees during a calculation or
+an undo action applies at the next property change, or to a cell when it next recalculates. The
+script is capped at 64 KiB, measured as UTF-8 bytes of the script text; an over-cap script sends no
+request and the cell shows `#VALUE!` with a reason naming `PythonInitScript`, its length and the
+limit. The dialog edits one line: separate statements with semicolons. The service limits neither
+the number nor the size of namespaces; one lives until the service runs out of memory.
 
 In a shared session a result also depends on the namespace, so the identity rule changes for
 finished results. Calc claims each `=PY()` result for the formula cell whose own evaluation uses
@@ -167,9 +188,9 @@ alive until the document closes.
 
 **Limits:** one admin setting, `security.python_compute.max_payload_bytes` (default 16 MiB, also
 for 0 or less; passed in by the kit), scales the budgets. A request over it is `#VALUE!` at once
-(transient, retried after 30 s). The two budgets below count each request as its code and data
-plus a fixed 1 KiB (`kRequestOverheadBytes`, for coolwsd's multipart framing), so many tiny
-requests are bounded too. Flow control, not failure: the kit is handed requests while
+(transient, retried after 30 s). The two budgets below count each request as its code, init
+script and data plus a fixed 1 KiB (`kRequestOverheadBytes`, for coolwsd's multipart framing), so
+many tiny requests are bounded too. Flow control, not failure: the kit is handed requests while
 those it holds without a result total at most 16 × `max_payload_bytes` (`kHandedOffPayloads`;
 always at least one); the rest stay `#BUSY!` in the outbox and go, oldest first, as results come.
 That also bounds coolwsd's per-document queue (behind its 8 in-flight POSTs). Backstop for kit
@@ -320,5 +341,5 @@ service answers `GET /health`.
 | `url` | `http://localhost:8000/v1/execute` | POST endpoint |
 | `api_key` | empty | Optional `Authorization: Bearer …` (omit header when empty) |
 | `timeout_secs` | `60` | Script timeout; wsd waits a few seconds longer |
-| `max_payload_bytes` | `16777216` | Largest request (code and data) and result, in bytes |
+| `max_payload_bytes` | `16777216` | Largest request (code, init script and data) and result, in bytes |
 | `session` | `isolated` | `isolated` or `document` (one namespace per document whose `PythonSharedSession` property is true); see Shared session |

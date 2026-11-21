@@ -39,9 +39,11 @@ struct ComputeRequest
     const char* data; // JSON, or null when no data argument was passed
     std::int32_t dataLen;
     std::int32_t shared; // 1 if the call asks for the document's shared session, else 0
+    const char* initScript; // null if the document has no init script
+    std::int32_t initScriptLen;
 };
 
-static_assert(sizeof(ComputeRequest) == 5 * sizeof(const char*) + 2 * sizeof(std::int32_t),
+static_assert(sizeof(ComputeRequest) == 7 * sizeof(const char*) + 2 * sizeof(std::int32_t),
               "ComputeRequest must match pythoncompute_request in bridge.h");
 static_assert(offsetof(ComputeRequest, id) == 0, "ComputeRequest::id must match bridge.h");
 static_assert(offsetof(ComputeRequest, idLen) == 1 * sizeof(const char*),
@@ -56,6 +58,12 @@ static_assert(offsetof(ComputeRequest, dataLen) == 5 * sizeof(const char*),
               "ComputeRequest::dataLen must match bridge.h");
 static_assert(offsetof(ComputeRequest, shared) == 5 * sizeof(const char*) + sizeof(std::int32_t),
               "ComputeRequest::shared must match bridge.h");
+static_assert(offsetof(ComputeRequest, initScript) ==
+                  5 * sizeof(const char*) + 2 * sizeof(std::int32_t),
+              "ComputeRequest::initScript must match bridge.h");
+static_assert(offsetof(ComputeRequest, initScriptLen) ==
+                  6 * sizeof(const char*) + 2 * sizeof(std::int32_t),
+              "ComputeRequest::initScriptLen must match bridge.h");
 
 using WakeupFn = void (*)();
 using RequestFn = int (*)(void* userdata, const ComputeRequest* request);
@@ -142,12 +150,15 @@ void wakeup()
         poll->addCallback([] { drainMainDocument(); });
 }
 
-// Build the binary frame: "pythoncompute: id=<n> code=<n>[ data=<n>][ shared=1]\n", followed
-// by the id, code, and data bytes in order. "shared=1" is a flag with no body part.
+// Build the binary frame:
+// "pythoncompute: id=<n> code=<n>[ init_script=<n>][ data=<n>][ shared=1]\n", followed by the
+// id, code, init script, and data bytes in order. "shared=1" is a flag with no body part.
 std::string buildFrame(const ComputeRequest& request)
 {
     std::string frame = "pythoncompute: id=" + std::to_string(request.idLen)
                         + " code=" + std::to_string(request.codeLen);
+    if (request.initScript)
+        frame += " init_script=" + std::to_string(request.initScriptLen);
     if (request.data)
         frame += " data=" + std::to_string(request.dataLen);
     if (request.shared)
@@ -155,9 +166,12 @@ std::string buildFrame(const ComputeRequest& request)
     frame += '\n';
     frame.reserve(frame.size() + static_cast<std::size_t>(request.idLen)
                   + static_cast<std::size_t>(request.codeLen)
+                  + (request.initScript ? static_cast<std::size_t>(request.initScriptLen) : 0)
                   + (request.data ? static_cast<std::size_t>(request.dataLen) : 0));
     frame.append(request.id, static_cast<std::size_t>(request.idLen));
     frame.append(request.code, static_cast<std::size_t>(request.codeLen));
+    if (request.initScript)
+        frame.append(request.initScript, static_cast<std::size_t>(request.initScriptLen));
     if (request.data)
         frame.append(request.data, static_cast<std::size_t>(request.dataLen));
     return frame;
@@ -169,7 +183,8 @@ int sendRequest(void* userdata, const ComputeRequest* request)
     auto* doc = static_cast<Document*>(userdata);
     if (!doc || !request)
         return 0;
-    assert(request->idLen >= 0 && request->codeLen >= 0 && request->dataLen >= 0);
+    assert(request->idLen >= 0 && request->codeLen >= 0 && request->dataLen >= 0
+           && request->initScriptLen >= 0);
     try
     {
         return doc->sendFrame(buildFrame(*request), WSOpCode::Binary) ? 1 : 0;

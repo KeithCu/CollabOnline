@@ -23,9 +23,9 @@
 
 namespace co::pythoncompute
 {
-/** Per-request overhead added to code and data in hand-off and held budgets, not against
- *  max_payload_bytes. Covers at least what coolwsd adds: meta part, multipart framing, and id.
- *  This bounds many tiny requests too. */
+/** Per-request overhead added to code, init script and data in hand-off and held budgets, not
+ *  against max_payload_bytes. Covers at least what coolwsd adds: meta part, multipart framing,
+ *  and id. This bounds many tiny requests too. */
 constexpr sal_Int64 kRequestOverheadBytes = 1024;
 
 /** security.python_compute.session, as the kit exports it in COOL_PYTHON_COMPUTE_SESSION. */
@@ -38,12 +38,14 @@ enum class SessionConfig
 /** Read the session mode from COOL_PYTHON_COMPUTE_SESSION. */
 SessionConfig sessionConfig();
 
-/** Return the volatile for rCell, sCode, and aData (cached, or pending with a queued request).
+/** Return the volatile for rCell, sCode, aData, and sInitScript (cached, or pending with a
+ *  queued request). sInitScript is the document's init script, or empty for none.
  *  When bShared is true, mark the request shared and allow claiming finished results.
  *  Caller must hold no lock other than SolarMutex. */
 rtl::Reference<PythonComputeVolatileResult>
 startCompute(const css::table::CellAddress& rCell, std::u16string_view sCode,
-             const cpo::uno::Sequence<cpo::uno::Any>& aData, bool bShared);
+             const cpo::uno::Sequence<cpo::uno::Any>& aData, bool bShared,
+             std::u16string_view sInitScript);
 
 /** Mark pVol's cache entry to rerun on the next recalc when nSheet < 0 or matches its sheet. */
 void invalidateForHardRecalc(const PythonComputeVolatileResult* pVol, sal_Int16 nSheet);

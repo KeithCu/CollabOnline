@@ -65,6 +65,9 @@ struct MultipartExecuteParts
     std::string order; // part names in body order, comma-separated
     bool hasData = false;
     bool transferEncoding = false; // any part has Content-Transfer-Encoding
+    std::string initScript;
+    std::string initScriptType;
+    bool hasInitScript = false;
 };
 
 std::optional<std::string> extractMultipartBoundary(const std::string& contentType)
@@ -161,6 +164,14 @@ std::optional<MultipartExecuteParts> parseMultipartExecute(const std::string& co
             out.data = std::move(payload);
             out.dataType = std::move(partType);
         }
+        else if (name == "init_script")
+        {
+            if (out.hasInitScript)
+                return std::nullopt;
+            out.hasInitScript = true;
+            out.initScript = std::move(payload);
+            out.initScriptType = std::move(partType);
+        }
         else
             return std::nullopt;
 
@@ -196,6 +207,7 @@ public:
                   ///< in-flight duplicate dropped
         QueuedDuplicate, ///< repeated id waiting in the queue is dropped
         Images, ///< valid, invalid, and oversized image replies
+        InitScript, ///< a document's PythonInitScript goes in an init_script part
 
         // Shared session
         DocumentShared, ///< document mode + property: one session_id, serial POSTs, close reset
@@ -467,6 +479,7 @@ private:
             case Scenario::SharedResetForbidden: return "UnitPythonComputeSharedResetForbidden";
             case Scenario::ResetBehindQueued: return "UnitPythonComputeResetBehindQueued";
             case Scenario::SharedServiceReset: return "UnitPythonComputeSharedServiceReset";
+            case Scenario::InitScript: return "UnitPythonComputeInitScript";
         }
         return "UnitPythonCompute";
     }
@@ -1043,6 +1056,7 @@ private:
             case Scenario::Refused: return 0;
             case Scenario::Load:
             case Scenario::TooLarge:
+            case Scenario::InitScript:
             case Scenario::ViewClosed: return 1;
             case Scenario::ResponseTooLarge: return 2;
             case Scenario::Images: return 4;
@@ -1472,6 +1486,8 @@ public:
         switch (scenario)
         {
             case Scenario::Load: return "pythoncompute.ods";
+            // pythoncompute.ods with the custom property PythonInitScript "import math".
+            case Scenario::InitScript: return "pythoncompute-init.ods";
             // Documents with PythonSharedSession = true. pythoncompute-order.ods also has A1:A3.
             case Scenario::SharedOrder: return "pythoncompute-order.ods";
             case Scenario::SharedRerun:
@@ -1600,6 +1616,19 @@ public:
         if (parts->hasData)
             LOK_ASSERT_MESSAGE("boundary marker not inside data part",
                                parts->data.find(marker) == std::string::npos);
+        if (parts->hasInitScript)
+            LOK_ASSERT_MESSAGE("boundary marker not inside init_script part",
+                               parts->initScript.find(marker) == std::string::npos);
+        // Only a document with a PythonInitScript property sends one, right after the code.
+        if (_scenario == Scenario::InitScript)
+        {
+            LOK_ASSERT(parts->hasInitScript);
+            LOK_ASSERT_EQUAL_STR("import math", parts->initScript);
+            LOK_ASSERT_EQUAL_STR("text/plain; charset=utf-8", parts->initScriptType);
+            LOK_ASSERT_MESSAGE("part order", parts->order.starts_with("meta,code,init_script"));
+        }
+        else
+            LOK_ASSERT(!parts->hasInitScript);
         Poco::JSON::Object::Ptr metaObj;
         LOK_ASSERT(JsonUtil::parseJSON(parts->meta, metaObj) && metaObj);
         std::string requestId;
@@ -1615,6 +1644,7 @@ public:
 
         // session_id belongs in the URL query only, never in meta.
         LOK_ASSERT(!metaObj->has("session_id"));
+        LOK_ASSERT(!metaObj->has("init_script"));
         if (isolatedPost && _scenario == Scenario::IsolatedBesideShared)
         {
             LOK_ASSERT_EQUAL_STR("py-beside", requestId);
@@ -1789,6 +1819,7 @@ public:
         switch (_scenario)
         {
             case Scenario::Load:
+            case Scenario::InitScript:
                 _expect.emplace_back("A1", "1");
                 break;
             case Scenario::Disabled:
@@ -2287,7 +2318,7 @@ UnitBase** unit_create_wsd_multi(void)
 {
     using S = UnitPythonCompute::Scenario;
     // Load first: forkit keeps Load's config, and Disabled needs a kit forked with enable on.
-    return new UnitBase*[30]{ new UnitPythonCompute(S::Load),
+    return new UnitBase*[31]{ new UnitPythonCompute(S::Load),
                               new UnitPythonCompute(S::Disabled),
                               new UnitPythonCompute(S::TooLarge),
                               new UnitPythonCompute(S::CloseMidFlight),
@@ -2300,6 +2331,7 @@ UnitBase** unit_create_wsd_multi(void)
                               new UnitPythonCompute(S::KitFrame),
                               new UnitPythonCompute(S::QueuedDuplicate),
                               new UnitPythonCompute(S::Images),
+                              new UnitPythonCompute(S::InitScript),
 
                               // Shared session
                               new UnitPythonCompute(S::DocumentShared),

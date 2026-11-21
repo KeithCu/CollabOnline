@@ -181,8 +181,9 @@ CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonComputeImageInvalidatesTile
     CPPUNIT_ASSERT_EQUAL(COL_LIGHTBLUE, middleOfB2(*pModelObj));
 }
 
-// Saving and reloading as ODS or XLSX should keep the PythonSharedSession property
-// and leave the =PY() formula text unchanged.
+// Saving and reloading as ODS or XLSX should keep the PythonSharedSession and
+// PythonInitScript properties, including line breaks in the script, and leave the =PY()
+// formula text unchanged.
 CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonSharedSessionPropertyRoundTrip)
 {
     createDoc("empty.ods");
@@ -195,14 +196,20 @@ CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonSharedSessionPropertyRoundT
     // Without a compute kit, =PY() evaluates to #BLOCKED! immediately.
     CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, getDoc().GetString(ScAddress(0, 0, 0)));
 
-    // Enable the shared session property on the document.
+    // Enable the shared session property and an init script on the document.
+    const OUString aScript = u"import math\nk = 2"_ustr;
     cpo::uno::Reference<document::XDocumentPropertiesSupplier> xSupplier(mxComponent,
                                                                          cpo::uno::UNO_QUERY_THROW);
-    xSupplier->getDocumentProperties()->getUserDefinedProperties()->addProperty(
-        u"PythonSharedSession"_ustr, beans::PropertyAttribute::REMOVABLE, cpo::uno::Any(true));
+    const cpo::uno::Reference<beans::XPropertyContainer> xUserProps
+        = xSupplier->getDocumentProperties()->getUserDefinedProperties();
+    xUserProps->addProperty(u"PythonSharedSession"_ustr, beans::PropertyAttribute::REMOVABLE,
+                            cpo::uno::Any(true));
+    xUserProps->addProperty(u"PythonInitScript"_ustr, beans::PropertyAttribute::REMOVABLE,
+                            cpo::uno::Any(aScript));
 
-    // Verify that PythonSharedSession survived reload as boolean true.
-    const auto checkProperty = [this]() {
+    // Verify that PythonSharedSession survived reload as boolean true and PythonInitScript with
+    // its text unchanged.
+    const auto checkProperty = [this, &aScript]() {
         cpo::uno::Reference<document::XDocumentPropertiesSupplier> xReloaded(
             mxComponent, cpo::uno::UNO_QUERY_THROW);
         cpo::uno::Reference<beans::XPropertySet> xUser(
@@ -211,15 +218,18 @@ CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testPythonSharedSessionPropertyRoundT
         const cpo::uno::Any aValue = xUser->getPropertyValue(u"PythonSharedSession"_ustr);
         CPPUNIT_ASSERT_EQUAL(cpo::uno::TypeClass_BOOLEAN, aValue.getValueTypeClass());
         CPPUNIT_ASSERT(aValue.get<bool>());
+        OUString aReloaded;
+        CPPUNIT_ASSERT(xUser->getPropertyValue(u"PythonInitScript"_ustr) >>= aReloaded);
+        CPPUNIT_ASSERT_EQUAL(aScript, aReloaded);
     };
 
-    // ODS should preserve the property and the formula text.
+    // ODS should preserve both properties and the formula text.
     saveAndReload(TestFilter::ODS);
     checkProperty();
     CPPUNIT_ASSERT_EQUAL(u"=PY(\"result=1\")"_ustr, getDoc().GetFormula(0, 0, 0));
     CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, getDoc().GetString(ScAddress(0, 0, 0)));
 
-    // XLSX should preserve the property as well.
+    // XLSX should preserve both properties as well.
     saveAndReload(TestFilter::XLSX);
     checkProperty();
 }

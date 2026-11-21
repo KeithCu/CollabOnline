@@ -7418,6 +7418,8 @@ constexpr std::string_view PYTHON_COMPUTE_META_TYPE = "application/json";
 // Allowed kit frame parts besides id, POSTed verbatim. Add new kit parts here.
 constexpr std::pair<std::string_view, std::string_view> PYTHON_COMPUTE_PART_TYPES[]{
     { "code", "text/plain; charset=utf-8" },
+    // The document's init script; the service runs it once per namespace, before the code.
+    { "init_script", "text/plain; charset=utf-8" },
     { "data", "application/json" },
 };
 
@@ -7589,7 +7591,7 @@ void DocumentBroker::handlePythonComputeRequest(const std::shared_ptr<Message>& 
             return;
         }
 
-        // Count code and data bytes only, matching bridge.cxx.
+        // Count code, init script and data bytes only, matching bridge.cxx.
         std::size_t bytes = 0;
         for (const PythonComputePart& part : frame->parts)
             bytes += part.bytes.size();
