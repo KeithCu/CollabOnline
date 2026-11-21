@@ -29,6 +29,8 @@
 #include <validat.hxx>
 
 #include <bridge.h>
+#include <boost/property_tree/json_parser.hpp>
+#include <boost/property_tree/ptree.hpp>
 #include <com/sun/star/beans/PropertyAttribute.hpp>
 #include <com/sun/star/beans/XPropertyContainer.hpp>
 #include <com/sun/star/document/XDocumentProperties.hpp>
@@ -43,6 +45,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <stdlib.h>
 #include <string>
 #include <string_view>
@@ -940,6 +943,20 @@ void answerPython(const CollectedRequest& rRequest, double fResult)
     complete(aWriter.finishAndGetAsOString());
 }
 
+// Answer rRequest as the service does, with the flat list rValues.
+void answerPythonList(const CollectedRequest& rRequest, const std::vector<double>& rValues)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", rRequest.id);
+    aWriter.put("status", "ok");
+    {
+        auto aResult = aWriter.startArray("result");
+        for (double fValue : rValues)
+            aWriter.putSimpleValue(fValue);
+    }
+    complete(aWriter.finishAndGetAsOString());
+}
+
 // Take queued requests and return 's' for shared or '-' for isolated per request.
 std::string takeSharedFlags()
 {
@@ -1533,6 +1550,104 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputePendingInputWaits)
         CPPUNIT_ASSERT_EQUAL(std::string::npos, rRequest.data.find("#BUSY!"));
         CPPUNIT_ASSERT(rRequest.data.find('3') != std::string::npos);
     }
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Range orientation
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeRangeRequestOrientation)
+{
+    // A range reaches the service as a list of rows, so a column and a row with equal values
+    // are two requests, not one shared cached request.
+    PythonComputeScope aScope;
+    std::vector<CollectedRequest> aRequests;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+
+    // A1:A3 and C1:E1 both hold 1, 2, 3.
+    const ScAddress aA1(0, 0, 0), aA2(0, 1, 0), aA3(0, 2, 0);
+    const ScAddress aC1(2, 0, 0), aD1(3, 0, 0), aE1(4, 0, 0);
+    m_pDoc->SetValue(aA1, 1.0);
+    m_pDoc->SetValue(aA2, 2.0);
+    m_pDoc->SetValue(aA3, 3.0);
+    m_pDoc->SetValue(aC1, 1.0);
+    m_pDoc->SetValue(aD1, 2.0);
+    m_pDoc->SetValue(aE1, 3.0);
+
+    // G1 sends the column, G2 the row.
+    const ScAddress aG1(6, 0, 0), aG2(6, 1, 0);
+    m_pDoc->SetString(aG1, u"=PY(\"result=data\";A1:A3)"_ustr);
+    m_pDoc->SetString(aG2, u"=PY(\"result=data\";C1:E1)"_ustr);
+    m_pDoc->CalcAll();
+    // Two requests: the data differs, so the cache key differs.
+    CPPUNIT_ASSERT_EQUAL(2, takePythonRequests(aRequests));
+
+    // The column is a list of one-cell rows, the row one list of three.
+    int nColumnRequests = 0;
+    int nRowRequests = 0;
+    for (const CollectedRequest& rRequest : aRequests)
+    {
+        boost::property_tree::ptree aTree;
+        std::istringstream aStream(rRequest.data);
+        boost::property_tree::read_json(aStream, aTree);
+        if (aTree.size() == 3)
+        {
+            double fExpected = 1.0;
+            for (const auto& rRow : aTree)
+            {
+                CPPUNIT_ASSERT_EQUAL(size_t(1), rRow.second.size());
+                const double fCell = rRow.second.begin()->second.get_value<double>();
+                CPPUNIT_ASSERT_DOUBLES_EQUAL(fExpected, fCell, 1e-12);
+                fExpected += 1.0;
+            }
+            ++nColumnRequests;
+        }
+        else
+        {
+            CPPUNIT_ASSERT_EQUAL(size_t(1), aTree.size());
+            const boost::property_tree::ptree& rRow = aTree.begin()->second;
+            CPPUNIT_ASSERT_EQUAL(size_t(3), rRow.size());
+            double fExpected = 1.0;
+            for (const auto& rCell : rRow)
+            {
+                CPPUNIT_ASSERT_DOUBLES_EQUAL(fExpected, rCell.second.get_value<double>(), 1e-12);
+                fExpected += 1.0;
+            }
+            ++nRowRequests;
+        }
+        answerPython(rRequest, 0.0);
+    }
+    CPPUNIT_ASSERT_EQUAL(1, nColumnRequests);
+    CPPUNIT_ASSERT_EQUAL(1, nRowRequests);
+
+    m_pDoc->DeleteTab(0);
+}
+
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeRangeResultOrientation)
+{
+    // A flat result list fills a column.
+    PythonComputeScope aScope;
+    std::vector<CollectedRequest> aRequests;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+
+    // I1:I3 is a column matrix formula shaped like the result it asks for.
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    m_pDoc->InsertMatrixFormula(8, 0, 8, 2, aMark, u"=PY(\"result=[1,2,3]\")"_ustr); // I1:I3
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1, takePythonRequests(aRequests));
+    CPPUNIT_ASSERT_EQUAL(std::string("result=[1,2,3]"), aRequests[0].code);
+    answerPythonList(aRequests[0], { 1.0, 2.0, 3.0 });
+
+    m_pDoc->CalcAll();
+    // The result is cached, so the recalc sends nothing.
+    CPPUNIT_ASSERT_EQUAL(0, takePythonRequests(aRequests));
+
+    // A flat result is a column, so it fills down.
+    const ScAddress aI1(8, 0, 0), aI2(8, 1, 0), aI3(8, 2, 0);
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aI1));
+    CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(aI2));
+    CPPUNIT_ASSERT_EQUAL(3.0, m_pDoc->GetValue(aI3));
 
     m_pDoc->DeleteTab(0);
 }

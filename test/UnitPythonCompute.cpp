@@ -301,7 +301,7 @@ private:
         std::string_view data; // exact expected bytes, or empty if none
         int result;
         std::string id;
-        bool hasGridData = false; // data is B1:B4, compared as parsed JSON values
+        bool hasGridData = false; // data holds B1:B4 as a column, compared as parsed JSON values
     };
     static inline const PostCase kMultipartCases[]{
         // Code containing wsd's boundary prefix should still parse: the random suffix keeps the
@@ -309,6 +309,8 @@ private:
         { "result=1#------CoolFormBoundary", "", 1, "" },
         // B1:B4 grid data, compared as parsed JSON values.
         { "result=data", "", 5, "", true },
+        // A bare value and the same range should arrive as one bare item and one nested grid.
+        { "result=mixed", "", 10, "", true },
         // Quotes, backslashes, non-ASCII, and newlines should arrive unescaped.
         { "result=2 # q\"b\\c\xC3\xA9\n#", "", 2, "" },
     };
@@ -1650,18 +1652,36 @@ public:
                 const Poco::Dynamic::Var parsed = parser.parse(parts->data);
                 LOK_ASSERT_MESSAGE("B1:B4 data is a JSON array",
                                    parsed.type() == typeid(Poco::JSON::Array::Ptr));
-                const auto arr = parsed.extract<Poco::JSON::Array::Ptr>();
-                LOK_ASSERT(arr);
-                LOK_ASSERT_EQUAL(static_cast<std::size_t>(4), arr->size());
-                LOK_ASSERT_MESSAGE("B1 numeric", JsonUtil::get(arr, 0).isNumeric());
-                LOK_ASSERT_EQUAL(0.1, JsonUtil::getElement<double>(arr, 0));
-                LOK_ASSERT_MESSAGE("B2 numeric", JsonUtil::get(arr, 1).isNumeric());
-                LOK_ASSERT_EQUAL(1.5e+30, JsonUtil::getElement<double>(arr, 1));
-                LOK_ASSERT_MESSAGE("B3 string", JsonUtil::get(arr, 2).isString());
-                LOK_ASSERT_EQUAL_STR("a\"b\\c\xC3\xA9",
-                                     JsonUtil::getElement<std::string>(arr, 2));
-                LOK_ASSERT_MESSAGE("B4 string", JsonUtil::get(arr, 3).isString());
-                LOK_ASSERT_EQUAL_STR("", JsonUtil::getElement<std::string>(arr, 3));
+                Poco::JSON::Array::Ptr grid = parsed.extract<Poco::JSON::Array::Ptr>();
+                LOK_ASSERT(grid);
+                if (code == "result=mixed")
+                {
+                    // A bare value and the range: one bare item and one nested grid, not one
+                    // list.
+                    LOK_ASSERT_EQUAL(static_cast<std::size_t>(2), grid->size());
+                    LOK_ASSERT_MESSAGE("bare 5 numeric", JsonUtil::get(grid, 0).isNumeric());
+                    LOK_ASSERT_EQUAL(5.0, JsonUtil::getElement<double>(grid, 0));
+                    grid = JsonUtil::getArray(grid, 1);
+                    LOK_ASSERT_MESSAGE("B1:B4 nested after the bare value", grid);
+                }
+                // B1:B4 is a column: a list of one-cell rows.
+                LOK_ASSERT_EQUAL(static_cast<std::size_t>(4), grid->size());
+                std::vector<Poco::Dynamic::Var> cells;
+                for (std::size_t i = 0; i < grid->size(); ++i)
+                {
+                    const Poco::JSON::Array::Ptr row = JsonUtil::getArray(grid, i);
+                    LOK_ASSERT_MESSAGE("B" + std::to_string(i + 1) + " is a row", row);
+                    LOK_ASSERT_EQUAL(static_cast<std::size_t>(1), row->size());
+                    cells.push_back(JsonUtil::get(row, 0));
+                }
+                LOK_ASSERT_MESSAGE("B1 numeric", cells[0].isNumeric());
+                LOK_ASSERT_EQUAL(0.1, cells[0].convert<double>());
+                LOK_ASSERT_MESSAGE("B2 numeric", cells[1].isNumeric());
+                LOK_ASSERT_EQUAL(1.5e+30, cells[1].convert<double>());
+                LOK_ASSERT_MESSAGE("B3 string", cells[2].isString());
+                LOK_ASSERT_EQUAL_STR("a\"b\\c\xC3\xA9", cells[2].convert<std::string>());
+                LOK_ASSERT_MESSAGE("B4 string", cells[3].isString());
+                LOK_ASSERT_EQUAL_STR("", cells[3].convert<std::string>());
             }
             else
             {
@@ -1785,13 +1805,14 @@ public:
                 enterPy(0, "A1", "result=1", "#VALUE!");
                 break;
             case Scenario::Multipart:
-                // A1 and A3 send code only. A2 also sends range data.
+                // A1 and A3 send code only. A2 and A4 also send range data.
                 enterPy(0, "A1", "result=1#------CoolFormBoundary", "1");
                 for (std::size_t i = 0; i < kGridCells.size(); ++i)
                     typeCell(0, "B" + std::to_string(i + 1), kGridCells[i]);
                 enterPyWithArgs(0, "A2", "result=data", "B1:B4", "5");
                 // Formula text: =PY("result=2 # q""b\cé"&CHAR(10)&"#").
                 enterPy(0, "A3", "result=2 # q\"\"b\\c\xC3\xA9\"&CHAR(10)&\"#", "2");
+                enterPyWithArgs(0, "A4", "result=mixed", "5;B1:B4", "10");
                 recalc(0);
                 break;
             case Scenario::KitFrame:

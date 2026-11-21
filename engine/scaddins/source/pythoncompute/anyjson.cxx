@@ -65,31 +65,6 @@ OUString capDetail(std::u16string_view aText)
     return OUString::Concat(aText.substr(0, nKeep)) + u"\u2026";
 }
 
-/** Detect 1×N or N×1 nested sequences and flatten to a 1D JSON array. */
-template <typename T>
-bool tryFlattenRowOrCol(const cpo::uno::Sequence<cpo::uno::Sequence<T>>& aGrid,
-                        cpo::uno::Sequence<T>& rFlat)
-{
-    const sal_Int32 nRows = aGrid.getLength();
-    if (nRows <= 0)
-        return false;
-    if (nRows == 1)
-    {
-        rFlat = aGrid[0];
-        return true;
-    }
-    for (sal_Int32 r = 0; r < nRows; ++r)
-    {
-        if (aGrid[r].getLength() != 1)
-            return false;
-    }
-    rFlat.realloc(nRows);
-    auto* p = rFlat.getArray();
-    for (sal_Int32 r = 0; r < nRows; ++r)
-        p[r] = aGrid[r][0];
-    return true;
-}
-
 void writeAnyValue(tools::JsonWriter& rWriter, const cpo::uno::Any& aValue,
                    std::optional<std::string_view> oName = std::nullopt);
 
@@ -169,12 +144,6 @@ void writeAnyGrid(tools::JsonWriter& rWriter,
                   const cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>>& aGrid,
                   std::optional<std::string_view> oName)
 {
-    cpo::uno::Sequence<cpo::uno::Any> aRowCol;
-    if (tryFlattenRowOrCol(aGrid, aRowCol))
-    {
-        withArray(rWriter, oName, [&]() { writeSequenceElements(rWriter, aRowCol); });
-        return;
-    }
     withArray(rWriter, oName, [&]() {
         for (sal_Int32 r = 0; r < aGrid.getLength(); ++r)
         {
@@ -188,15 +157,6 @@ void writeDoubleGrid(tools::JsonWriter& rWriter,
                      const cpo::uno::Sequence<cpo::uno::Sequence<double>>& aGrid,
                      std::optional<std::string_view> oName)
 {
-    cpo::uno::Sequence<double> aRowCol;
-    if (tryFlattenRowOrCol(aGrid, aRowCol))
-    {
-        withArray(rWriter, oName, [&]() {
-            for (sal_Int32 i = 0; i < aRowCol.getLength(); ++i)
-                writeNumber(rWriter, std::nullopt, aRowCol[i]);
-        });
-        return;
-    }
     withArray(rWriter, oName, [&]() {
         for (sal_Int32 r = 0; r < aGrid.getLength(); ++r)
         {
@@ -298,7 +258,7 @@ void writeAnyValue(tools::JsonWriter& rWriter, const cpo::uno::Any& aValue,
     writeNull(rWriter, oName);
 }
 
-// Convert aIn to a scalar, 2D grid (1×N if flat), or "" for [] and zero-column rows.
+// Convert aIn to a scalar, 2D grid (N×1 if flat), or "" for [] and zero-column rows.
 // ReplyHandler maps null in result to "" and refuses a third list level, keeping rows scalar.
 // Return nullopt on ragged or mixed scalar/row lists.
 std::optional<cpo::uno::Any> toCellValue(const cpo::uno::Any& aIn)
@@ -310,12 +270,16 @@ std::optional<cpo::uno::Any> toCellValue(const cpo::uno::Any& aIn)
         return cpo::uno::Any(OUString());
     if (aList[0].getValueTypeClass() != cpo::uno::TypeClass_SEQUENCE)
     {
-        for (const auto& e : aList)
+        // A flat list is one N×1 column; a nested list after a scalar has no place in it.
+        cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aColumn(aList.getLength());
+        auto* pCells = aColumn.getArray();
+        for (sal_Int32 i = 0; i < aList.getLength(); ++i)
         {
-            if (e.getValueTypeClass() == cpo::uno::TypeClass_SEQUENCE)
+            if (aList[i].getValueTypeClass() == cpo::uno::TypeClass_SEQUENCE)
                 return std::nullopt;
+            pCells[i] = cpo::uno::Sequence<cpo::uno::Any>{ aList[i] };
         }
-        return cpo::uno::Any(cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>>{ aList });
+        return cpo::uno::Any(aColumn);
     }
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aGrid(aList.getLength());
     auto* pRows = aGrid.getArray();

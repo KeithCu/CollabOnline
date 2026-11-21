@@ -50,7 +50,7 @@ process holds requests back. The kit exports the session setting in
 `COOL_PYTHON_COMPUTE_SESSION` at process start, so the first `=PY()` already asks for the right
 session.
 
-**Service contract** (writeragent compute service 0.9.5 or later): coolwsd POSTs each request
+**Service contract** (writeragent compute service 0.9.6 or later): coolwsd POSTs each request
 to `url` (its path must end in `/execute`), with `?session_id=` in the query, never in the body,
 when the request runs in a shared session. Reset Python Session and the document's close POST an
 empty body to the same path with `/execute` replaced by `/session/reset?session_id=`; only HTTP
@@ -171,7 +171,8 @@ those it holds without a result total at most 16 × `max_payload_bytes` (`kHande
 always at least one); the rest stay `#BUSY!` in the outbox and go, oldest first, as results come.
 That also bounds coolwsd's per-document queue (behind its 8 in-flight POSTs). Backstop for kit
 memory: past 64 × `max_payload_bytes`, at least 1 GiB, of pending requests (`kHeldPayloads`), a
-new request is `#N/A` (transient); the only pending request is never refused.
+new request is `#N/A` (transient); the only pending request is never refused. A column costs one
+bracket pair per cell in the request.
 
 **Errors:** Failures finish as formula errors. The reason a reply carries (the service's error,
 coolwsd's transport or timeout reason, or the AddIn's parse failure), or the AddIn's own reason for
@@ -206,12 +207,25 @@ when the body absorbs it.
 inside `result` is `#VALUE!`, and so is a reply whose `status` or `error` is not a string,
 `transient` or `session_reset` not a boolean, `images` not an array, or any key or string not
 valid UTF-8.
-Non-empty lists and rectangular 2D arrays (including N×1 columns) become `sequence<sequence<any>>`
-for Calc matrix formulas; `[]`, `[[]]` and `[[],[]]` are an empty string (an empty cell, like
-`null`). A list that mixes scalars and rows, or whose rows differ in length, or that is nested
-deeper than a list of lists, is `#VALUE!` and cached like a result. Bare JSON numbers stay
-scalars; one-element lists are 1×1 matrices.
+On the request a range is always a list of rows (`[[1],[2],[3]]` is a column, `[[1,2,3]]` a row),
+and several arguments are a list. The split follows depth: a top-level array whose elements are
+all arrays of scalars is one grid; one that holds a bare value or a grid (an array of arrays) is an
+argument list, so `[[1,2,3],[4,5,6]]` is one 2×3 grid, not two arguments. A single-cell reference
+or literal is a bare value; `A1:A1` or a 1×1 matrix is `[[v]]`. Python sees both as a 1×1 range. So
+a list of several arguments holds bare values and nested grids (`[5, [[1, 2]]]`). Splitting bare
+values needs writeragent 0.9.6 or later; that service reads an older kit's flat range as one input
+per cell, so upgrade both together.
+In a result, non-empty lists and rectangular 2D arrays become `sequence<sequence<any>>` for Calc
+matrix formulas; a flat list `[1,2,3]` is a column and `[[1,2,3]]` is a row. `[]`, `[[]]` and
+`[[],[]]` are an empty string (an empty cell, like `null`). A list that mixes scalars and rows, or
+whose rows differ in length, or that is nested deeper than a list of lists, is `#VALUE!` and
+cached like a result. Bare JSON numbers stay scalars; one-element lists are 1×1 matrices.
+Calc fits the result to a matrix formula: a single value, row or column repeats, other extra cells
+are `#N/A`, and a smaller range truncates.
 Single-cell formulas currently keep only the matrix's top-left value; automatic spill is deferred.
+Scripts written against the flat convention change meaning: a column has shape (N, 1) in Python,
+not (1, N), so `data[0]`, `len(data)` and `data.shape` change, and a flat result fills down
+instead of across.
 
 **Images:** the bytes of `images[]` come from the compute service, which runs the user's code. The
 first entry's `data_b64` is the result; the other entries are checked as JSON and dropped. An empty

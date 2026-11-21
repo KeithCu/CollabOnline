@@ -63,6 +63,7 @@
 #include <boost/property_tree/ptree.hpp>
 
 #include <initializer_list>
+#include <iterator>
 #include <sstream>
 #include <limits>
 #include <optional>
@@ -1322,21 +1323,22 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_grids)
     // tools::JsonWriter inserts spaces after [ and commas.
     CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aFlat)));
 
-    // Typed matrix / vector paths — 1×N / N×1 flatten like Any grids / Classic.
+    // Typed matrix / vector paths: a flat sequence is a flat list, and a typed grid is a list
+    // of rows like an Any grid, so a 1×N row and an N×1 column keep their orientation.
     cpo::uno::Sequence<double> aDRow{ 1.0, 2.0, 3.0 };
     CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aDRow)));
 
     cpo::uno::Sequence<cpo::uno::Sequence<double>> aDRowGrid{
         cpo::uno::Sequence<double>{ 1.0, 2.0, 3.0 },
     };
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aDRowGrid)));
+    CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2, 3]]"_ustr, dataJson(cpo::uno::Any(aDRowGrid)));
 
     cpo::uno::Sequence<cpo::uno::Sequence<double>> aDColGrid{
         cpo::uno::Sequence<double>{ 1.0 },
         cpo::uno::Sequence<double>{ 2.0 },
         cpo::uno::Sequence<double>{ 3.0 },
     };
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(cpo::uno::Any(aDColGrid)));
+    CPPUNIT_ASSERT_EQUAL(u"[ [ 1], [ 2], [ 3]]"_ustr, dataJson(cpo::uno::Any(aDColGrid)));
 
     cpo::uno::Sequence<cpo::uno::Sequence<double>> aDGrid{
         cpo::uno::Sequence<double>{ 1.0, 2.0 },
@@ -1344,14 +1346,15 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_grids)
     };
     CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2], [ 3, 4]]"_ustr, dataJson(cpo::uno::Any(aDGrid)));
 
-    // Calc ranges are Sequence<Sequence<Any>> — must not emit null.
+    // Calc ranges are Sequence<Sequence<Any>> — must not emit null. Every range is a list of
+    // rows, so a row and a column differ.
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRowGrid{
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(2.0),
                                            cpo::uno::Any(3.0) }
     };
     cpo::uno::Any aRowAny;
     aRowAny <<= aRowGrid;
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(aRowAny));
+    CPPUNIT_ASSERT_EQUAL(u"[ [ 1, 2, 3]]"_ustr, dataJson(aRowAny));
 
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aColGrid{
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0) },
@@ -1360,9 +1363,15 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyToJsonFragment_grids)
     };
     cpo::uno::Any aColAny;
     aColAny <<= aColGrid;
-    CPPUNIT_ASSERT_EQUAL(u"[ 1, 2, 3]"_ustr, dataJson(aColAny));
+    CPPUNIT_ASSERT_EQUAL(u"[ [ 1], [ 2], [ 3]]"_ustr, dataJson(aColAny));
 
-    // Non-flattened 2×2 mixed Any grid (production Calc shape).
+    // A 1×1 range is a grid too, unlike a bare value.
+    cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aOneCellGrid{
+        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(5.0) },
+    };
+    CPPUNIT_ASSERT_EQUAL(u"[ [ 5]]"_ustr, dataJson(cpo::uno::Any(aOneCellGrid)));
+
+    // 2×2 mixed Any grid (production Calc shape).
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aAnyGrid{
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(2.0) },
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(3.0), cpo::uno::Any(4.0) },
@@ -1393,7 +1402,15 @@ CPPUNIT_TEST_FIXTURE(Test, test_buildExecuteRequestJson)
     ++itTwo;
     CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, itTwo->second.get_value<double>(), 1e-12);
 
-    // Multiple AddIn ranges → JSON array of grids (each range may flatten).
+    // The nth element of the array node rArray.
+    auto nth = [](const boost::property_tree::ptree& rArray,
+                  size_t n) -> const boost::property_tree::ptree& {
+        auto it = rArray.begin();
+        std::advance(it, n);
+        return it->second;
+    };
+
+    // Multiple AddIn ranges → JSON array of grids, each still a list of rows.
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRangeA{
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(2.0) },
     };
@@ -1404,18 +1421,30 @@ CPPUNIT_TEST_FIXTURE(Test, test_buildExecuteRequestJson)
     cpo::uno::Sequence<cpo::uno::Any> aTwoRanges{ cpo::uno::Any(aRangeA), cpo::uno::Any(aRangeB) };
     const boost::property_tree::ptree aMultiTree = parseJson(buildDataJson(aTwoRanges));
     CPPUNIT_ASSERT_EQUAL(size_t(2), aMultiTree.size());
-    auto itOuter = aMultiTree.begin();
-    CPPUNIT_ASSERT_EQUAL(size_t(2), itOuter->second.size());
-    auto itRowA = itOuter->second.begin();
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, itRowA->second.get_value<double>(), 1e-12);
-    ++itRowA;
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, itRowA->second.get_value<double>(), 1e-12);
-    ++itOuter;
-    CPPUNIT_ASSERT_EQUAL(size_t(2), itOuter->second.size());
-    auto itRowB = itOuter->second.begin();
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(3.0, itRowB->second.get_value<double>(), 1e-12);
-    ++itRowB;
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(4.0, itRowB->second.get_value<double>(), 1e-12);
+    // Range A is one row of two, range B two rows of one.
+    const boost::property_tree::ptree& rGridA = nth(aMultiTree, 0);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), rGridA.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(2), nth(rGridA, 0).size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, nth(nth(rGridA, 0), 0).get_value<double>(), 1e-12);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, nth(nth(rGridA, 0), 1).get_value<double>(), 1e-12);
+    const boost::property_tree::ptree& rGridB = nth(aMultiTree, 1);
+    CPPUNIT_ASSERT_EQUAL(size_t(2), rGridB.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nth(rGridB, 0).size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(3.0, nth(nth(rGridB, 0), 0).get_value<double>(), 1e-12);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nth(rGridB, 1).size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(4.0, nth(nth(rGridB, 1), 0).get_value<double>(), 1e-12);
+
+    // A single cell or literal is a bare value, so a mixed list holds bare values and nested
+    // grids, and the service makes each item its own input.
+    cpo::uno::Sequence<cpo::uno::Any> aMixed{ cpo::uno::Any(5.0), cpo::uno::Any(aRangeA) };
+    const boost::property_tree::ptree aMixedTree = parseJson(buildDataJson(aMixed));
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aMixedTree.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(0), nth(aMixedTree, 0).size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0, nth(aMixedTree, 0).get_value<double>(), 1e-12);
+    const boost::property_tree::ptree& rMixedGrid = nth(aMixedTree, 1);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), rMixedGrid.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(2), nth(rMixedGrid, 0).size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, nth(nth(rMixedGrid, 0), 0).get_value<double>(), 1e-12);
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_jsonRejectsInvalidUtf8)
@@ -1539,15 +1568,35 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonResultToAny)
     CPPUNIT_ASSERT(aRes.aValue >>= s);
     CPPUNIT_ASSERT(s.isEmpty());
 
-    aRes = jsonResultToAny(R"({"id":"1","status":"ok","result":[1,2,3]})");
+    // A flat list is a column; [[...]] is a row.
+    const std::string aColumnJson = okReplyWith([](tools::JsonWriter& rWriter) {
+        for (int n : { 1, 2, 3 })
+            rWriter.putSimpleValue(n);
+    });
+    aRes = jsonResultToAny(aColumnJson);
     CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, aRes.eKind);
-    // A numeric list should produce a 1×N grid.
+    // The flat list should produce a 3×1 grid.
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aMatrix;
     CPPUNIT_ASSERT(aRes.aValue >>= aMatrix);
-    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), aMatrix.getLength());
-    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), aMatrix[0].getLength());
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, gridNumber(aMatrix, 0, 0), 1e-12);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(3.0, gridNumber(aMatrix, 0, 2), 1e-12);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), aMatrix.getLength());
+    for (sal_Int32 r = 0; r < 3; ++r)
+    {
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(1), aMatrix[r].getLength());
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(static_cast<double>(r + 1), gridNumber(aMatrix, r, 0), 1e-12);
+    }
+
+    const std::string aRowJson = okReplyWith([](tools::JsonWriter& rWriter) {
+        auto aRow = rWriter.startAnonArray();
+        for (int n : { 1, 2, 3 })
+            rWriter.putSimpleValue(n);
+    });
+    aRes = jsonResultToAny(aRowJson);
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, aRes.eKind);
+    cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRowMatrix;
+    CPPUNIT_ASSERT(aRes.aValue >>= aRowMatrix);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), aRowMatrix.getLength());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), aRowMatrix[0].getLength());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(3.0, gridNumber(aRowMatrix, 0, 2), 1e-12);
 
     // Rectangular nested numeric lists should produce an R×C grid.
     aRes = jsonResultToAny(R"({"id":"1","status":"ok","result":[[1,2],[3,4]]})");
@@ -1669,7 +1718,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyJsonFragment_roundTrip)
         return aWriter.finishAndGetAsStdString();
     };
 
-    // A row vector should serialize as a flat JSON array and parse back as a 1×N grid.
+    // Emit then parse should keep the shape: a row stays 1×N, a column N×1.
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRow{
         cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(2.0),
                                            cpo::uno::Any(3.0) },
@@ -1682,6 +1731,20 @@ CPPUNIT_TEST_FIXTURE(Test, test_anyJsonFragment_roundTrip)
     CPPUNIT_ASSERT_EQUAL(sal_Int32(1), aRowMat.getLength());
     CPPUNIT_ASSERT_EQUAL(sal_Int32(3), aRowMat[0].getLength());
     CPPUNIT_ASSERT_DOUBLES_EQUAL(2.0, gridNumber(aRowMat, 0, 1), 1e-12);
+
+    cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aColumn{
+        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0) },
+        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(2.0) },
+        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(3.0) },
+    };
+    const OUString sColumn = dataJson(cpo::uno::Any(aColumn));
+    aRes = jsonResultToAny(wrapOk(sColumn));
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, aRes.eKind);
+    cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aColumnMat;
+    CPPUNIT_ASSERT(aRes.aValue >>= aColumnMat);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), aColumnMat.getLength());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), aColumnMat[2].getLength());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(3.0, gridNumber(aColumnMat, 2, 0), 1e-12);
 
     // Typed double 2×2 stays nested through emit → parse.
     cpo::uno::Sequence<cpo::uno::Sequence<double>> aDGrid{

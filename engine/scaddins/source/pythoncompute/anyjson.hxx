@@ -30,8 +30,8 @@ namespace co::pythoncompute
 SAL_DLLPUBLIC_EXPORT cpo::uno::Any makeFormulaErrorAny(FormulaError e);
 
 /** Serialize aData as JSON: one value directly, or several as an array. Empty means no data
- *  argument, which differs from a null argument. Flattens 1×N and N×1 ranges to 1D to match
- *  Classic normalize_python_data_shape. */
+ *  argument, which differs from a null argument. A range is a list of rows, so 1×N and N×1 keep
+ *  their orientation. */
 SAL_DLLPUBLIC_EXPORT std::string buildDataJson(const cpo::uno::Sequence<cpo::uno::Any>& aData);
 
 /** How a service result envelope was classified. Every kind sets ReplyResult::aValue to a cell
