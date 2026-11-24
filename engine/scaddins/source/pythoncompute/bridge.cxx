@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <list>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -174,10 +175,13 @@ sal_Int64 payloadBudget(const BridgeState& s, sal_Int64 nPayloads)
     return s.nMaxPayloadBytes * nPayloads;
 }
 
-// Hash fixed-width rCell coordinates, then initScript, code and dataJson each prefixed with its
-// length, then a bShared byte. No field boundary can collide, even with embedded NUL bytes.
+// Hash fixed-width rCell coordinates, then initScript prefixed with its length, then any
+// oSurrogate (a flag byte, then its length-prefixed argument code units and its UTF-16 code
+// unit), then code and dataJson each prefixed with its length, then a bShared byte. No field
+// boundary can collide, even with embedded NUL bytes.
 std::string makeCacheKey(const css::table::CellAddress& rCell, std::string_view code,
-                         std::string_view initScript, std::string_view dataJson, bool bShared)
+                         std::string_view initScript, std::string_view dataJson, bool bShared,
+                         const std::optional<UnpairedSurrogate>& oSurrogate)
 {
     comphelper::Hash aHash(comphelper::HashType::SHA256);
     const sal_Int32 aCoords[3] = { rCell.Sheet, rCell.Column, rCell.Row };
@@ -188,6 +192,16 @@ std::string makeCacheKey(const css::table::CellAddress& rCell, std::string_view 
         aHash.update(s.data(), s.size());
     };
     updateField(initScript);
+    const sal_uInt8 nSurrogate = oSurrogate ? 1 : 0;
+    aHash.update(&nSurrogate, sizeof(nSurrogate));
+    if (oSurrogate)
+    {
+        const sal_uInt64 nArgLen = oSurrogate->argument.size();
+        aHash.update(&nArgLen, sizeof(nArgLen));
+        aHash.update(oSurrogate->argument.data(),
+                     oSurrogate->argument.size() * sizeof(sal_Unicode));
+        aHash.update(&oSurrogate->unit, sizeof(oSurrogate->unit));
+    }
     updateField(code);
     updateField(dataJson);
     const sal_uInt8 nShared = bShared ? 1 : 0;
@@ -238,6 +252,14 @@ DeferredNotify* queueDeferredNotifySlot(BridgeState& s, const VolRef& xVol)
         return nullptr;
     s.aDeferredNotify.push_back(DeferredNotify{ xVol, 0 });
     return &s.aDeferredNotify.back();
+}
+
+/** The error detail reason for an unpaired UTF-16 surrogate in a request. */
+OUString formatUnpairedSurrogateReason(const UnpairedSurrogate& rSurrogate)
+{
+    return OUString::Concat(rSurrogate.argument) + " holds an unpaired UTF-16 surrogate (U+"
+           + OUString::number(rSurrogate.unit, 16).toAsciiUpperCase()
+           + "), which is not a character";
 }
 
 /** A detail with the reason rReason and the details rDetails, and no output. */
@@ -698,9 +720,13 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
     const sal_Int32 nInitScriptBytes = aInitScriptUtf8.getLength();
     const bool bInitScriptOverCap = nInitScriptBytes > kMaxInitScriptBytes;
 
-    // "shared" and the init script are part of the key: changing either property makes the cell
-    // a new request.
-    const std::string cacheKey = makeCacheKey(rCell, code, aInitScriptUtf8, dataJson, bShared);
+    // "shared", the init script and any unpaired surrogate are part of the key: UTF-8 has no form
+    // for an unpaired surrogate, so the conversion above writes a '?' for it or drops it, and the
+    // surrogate keeps such a request apart from every text that converts to the same bytes.
+    const std::optional<UnpairedSurrogate> oSurrogate
+        = findUnpairedSurrogate(sCode, sInitScript, aData);
+    const std::string cacheKey
+        = makeCacheKey(rCell, code, aInitScriptUtf8, dataJson, bShared, oSurrogate);
     const auto now = Clock::now();
     // Set before load only by a brokering kit with python compute enabled.
     // Without it, return Blocked instead of leaving the cell #BUSY! forever.
@@ -782,6 +808,19 @@ VolRef startCompute(const css::table::CellAddress& rCell, std::u16string_view sC
         return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
                               makeFormulaErrorAny(FormulaError::NotAvailable),
                               CacheEntry::State::Error, bShared, makeDetail(sWhy));
+    }
+
+    // The service would get data that is not UTF-8, or another text than the document's: the
+    // conversion of code and the init script to UTF-8 writes a '?' for the surrogate and can drop
+    // the character after it.
+    if (oSurrogate)
+    {
+        const OUString sWhy = formatUnpairedSurrogateReason(*oSurrogate);
+        SAL_INFO("scaddins.pythoncompute", "startCompute: " << sWhy);
+        // Deterministic: cached as Error like the oversized init script above.
+        return finishedResult(s, cacheKey, rCell.Sheet, xReuseVol,
+                              makeFormulaErrorAny(FormulaError::NoValue), CacheEntry::State::Error,
+                              bShared, makeDetail(sWhy));
     }
 
     const bool bReusing = xReuseVol.is();

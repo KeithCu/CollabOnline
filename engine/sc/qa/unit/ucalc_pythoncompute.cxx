@@ -2887,6 +2887,23 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailFollowsRowIn
     m_pDoc->DeleteTab(0);
 }
 
+// Error cases: unpaired UTF-16 surrogates
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeErrorDetailUnpairedSurrogate)
+{
+    // A formula literal with a lone high surrogate is refused by the AddIn with a detail reason.
+    PythonComputeScope aScope;
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"x='\xD83D'\")"_ustr);
+    m_pDoc->CalcAll();
+    // No request is queued, so the cell is finished at once rather than #BUSY!.
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, m_pDoc->GetString(aA1));
+    CPPUNIT_ASSERT(!pythonReasonAt(*m_pDoc, aA1).isEmpty());
+
+    m_pDoc->DeleteTab(0);
+}
+
 CPPUNIT_PLUGIN_IMPLEMENT();
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab cinoptions=b1,g0,N-s cinkeys+=0=break: */

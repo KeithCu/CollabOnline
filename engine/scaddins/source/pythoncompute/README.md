@@ -84,9 +84,10 @@ wakeup, which just queues a poll callback. `take_requests` moves the outbox out 
 
 **Identity:** Same `(cell, code, data)` returns the **same** `XVolatileResult` (AddIn.idl). A
 cache hit does not queue a new request. Cache keys are SHA-256 of the calling cell's
-`(sheet, col, row)` (or `(-1, -1, -1)` outside a document cell), the init script, the code, the
-data JSON, and whether the call asks for the shared session, so two cells with the same formula
-run independently.
+`(sheet, col, row)` (or `(-1, -1, -1)` outside a document cell), the init script, any unpaired
+surrogate (argument name and UTF-16 code unit), which has no UTF-8 form, the code, the data JSON,
+and whether the call asks for the shared session, so two cells with the same formula run
+independently.
 
 **Shared session:** `security.python_compute.session` (which the kit exports in
 `COOL_PYTHON_COMPUTE_SESSION` at start) is `isolated` (the default: every cell runs alone) or
@@ -181,10 +182,11 @@ matching entries `Rerun` (or sets `rerunWhenDone` while `Pending`) and bypasses 
 window; the next recalc reuses the same volatile and defers the `#BUSY!` listener notification.
 Transient errors (coolwsd marks them `"transient":true`, such as transport, timeout or too large)
 become `Error` with `retryAfter = now + 30 s` (`kRetryAfterMs`): the next recalc after that sends
-again, so there is no retry storm. Entries are never erased on error. A pending entry's key is
-never reused (its volatile is held and its state is not `Error`). Each time the cache has doubled,
-lapsed entries are pruned; live ones are never evicted. Calc's `ScAddInListener` keeps volatiles
-alive until the document closes.
+again, so there is no retry storm. The AddIn's refusal of a request that holds an unpaired UTF-16
+surrogate is cached as `Error` the same way; after the window the next recalc checks the request
+again. Entries are never erased on error. A pending entry's key is never reused (its volatile is
+held and its state is not `Error`). Each time the cache has doubled, lapsed entries are pruned; live
+ones are never evicted. Calc's `ScAddInListener` keeps volatiles alive until the document closes.
 
 **Limits:** one admin setting, `security.python_compute.max_payload_bytes` (default 16 MiB, also
 for 0 or less; passed in by the kit), scales the budgets. A request over it is `#VALUE!` at once
@@ -223,6 +225,7 @@ when the body absorbs it.
 | An image whose text is over `kMaxImageBase64Bytes`, or whose base64 decode or a decoder step throws `std::bad_alloc` | `#VALUE!` (retried after 30 s) |
 | Feature off in the kit's coolwsd.xml | `FormulaError::Blocked`, shown as `#BLOCKED!`, nothing sent |
 | No Online kit (desktop) | `FormulaError::Blocked`, shown as `#BLOCKED!` |
+| Unpaired UTF-16 surrogate in code, data or `PythonInitScript` | `#VALUE!`, no request; the reason names the argument and the code unit |
 | Over the held-bytes backstop | `#N/A` (retried after 30 s) |
 | Interim pending | `FormulaError::Busy`, shown as `#BUSY!` |
 | ok, `null` result, no images | empty string |
@@ -271,6 +274,8 @@ instead of across.
 - A Busy cell or element (a pending `=PY()` result, or a formula calculated from one) is not sent
   as text (`FormulaError::Busy`, `Err:1001`); the call is Busy and waits (see Pending inputs).
 - A text cell that holds `#DIV/0!` and an error cell are the same string in Python.
+- Text with an unpaired UTF-16 surrogate has no UTF-8 form: the call is `#VALUE!` and Python is not
+  called. A surrogate pair is one character and is sent.
 
 **Images:** the bytes of `images[]` come from the compute service, which runs the user's code. The
 first entry's `data_b64` is the result; the other entries are checked as JSON and dropped. An empty

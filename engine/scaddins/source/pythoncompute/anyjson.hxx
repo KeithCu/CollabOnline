@@ -21,6 +21,7 @@
 #include <rtl/ustring.hxx>
 #include <sal/types.h>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -33,6 +34,19 @@ SAL_DLLPUBLIC_EXPORT cpo::uno::Any makeFormulaErrorAny(FormulaError e);
  *  argument, which differs from a null argument. A range is a list of rows, so 1×N and N×1 keep
  *  their orientation. */
 SAL_DLLPUBLIC_EXPORT std::string buildDataJson(const cpo::uno::Sequence<cpo::uno::Any>& aData);
+
+/** The first unpaired UTF-16 surrogate in a request's code, init script or data arguments. */
+struct UnpairedSurrogate
+{
+    std::u16string_view argument;
+    sal_Unicode unit = 0;
+};
+
+/** The first of sCode, sInitScript and the data arguments rData, in this order, that holds an
+ *  unpaired UTF-16 surrogate, and the first one it holds. nullopt when none does. */
+SAL_DLLPUBLIC_EXPORT std::optional<UnpairedSurrogate>
+findUnpairedSurrogate(std::u16string_view sCode, std::u16string_view sInitScript,
+                      const cpo::uno::Sequence<cpo::uno::Any>& rData);
 
 /** How a service result envelope was classified. Every kind sets ReplyResult::aValue to a cell
  *  value. */

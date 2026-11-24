@@ -293,6 +293,66 @@ std::optional<cpo::uno::Any> toCellValue(const cpo::uno::Any& aIn)
     return cpo::uno::Any(aGrid);
 }
 
+/** The first unpaired surrogate of s. */
+std::optional<sal_Unicode> firstUnpairedSurrogate(std::u16string_view s)
+{
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        const sal_Unicode c = s[i];
+        if (rtl::isHighSurrogate(c))
+        {
+            if (i + 1 >= s.size() || !rtl::isLowSurrogate(s[i + 1]))
+                return c;
+            ++i;
+        }
+        else if (rtl::isLowSurrogate(c))
+            return c;
+    }
+    return std::nullopt;
+}
+
+/** The first unpaired surrogate of the text that writeAnyValue writes for a: its string, or one
+ *  of the strings of its sequence. */
+std::optional<sal_Unicode> firstUnpairedSurrogate(const cpo::uno::Any& a)
+{
+    OUString s;
+    if (a >>= s)
+        return firstUnpairedSurrogate(s);
+    cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aGrid;
+    if (a >>= aGrid)
+    {
+        for (const auto& rRow : aGrid)
+        {
+            for (const auto& rElem : rRow)
+            {
+                if (const std::optional<sal_Unicode> oUnit = firstUnpairedSurrogate(rElem))
+                    return oUnit;
+            }
+        }
+        return std::nullopt;
+    }
+    cpo::uno::Sequence<cpo::uno::Any> aSeq;
+    if (a >>= aSeq)
+    {
+        for (const auto& rElem : aSeq)
+        {
+            if (const std::optional<sal_Unicode> oUnit = firstUnpairedSurrogate(rElem))
+                return oUnit;
+        }
+        return std::nullopt;
+    }
+    cpo::uno::Sequence<OUString> aStrings;
+    if (a >>= aStrings)
+    {
+        for (const auto& rString : aStrings)
+        {
+            if (const std::optional<sal_Unicode> oUnit = firstUnpairedSurrogate(rString))
+                return oUnit;
+        }
+    }
+    return std::nullopt;
+}
+
 // Max JSON nesting depth for a reply, counting its outer object. Deeper replies are rejected.
 constexpr int kMaxJsonDepth = 64;
 
@@ -808,6 +868,23 @@ std::string co::pythoncompute::buildDataJson(const cpo::uno::Sequence<cpo::uno::
     aDoc.erase(nEnd);
     aDoc.erase(0, nStart);
     return aDoc;
+}
+
+std::optional<co::pythoncompute::UnpairedSurrogate>
+co::pythoncompute::findUnpairedSurrogate(std::u16string_view sCode,
+                                         std::u16string_view sInitScript,
+                                         const cpo::uno::Sequence<cpo::uno::Any>& rData)
+{
+    if (const std::optional<sal_Unicode> oUnit = firstUnpairedSurrogate(sCode))
+        return UnpairedSurrogate{ u"code", *oUnit };
+    if (const std::optional<sal_Unicode> oUnit = firstUnpairedSurrogate(sInitScript))
+        return UnpairedSurrogate{ u"PythonInitScript", *oUnit };
+    for (const auto& rArg : rData)
+    {
+        if (const std::optional<sal_Unicode> oUnit = firstUnpairedSurrogate(rArg))
+            return UnpairedSurrogate{ u"data", *oUnit };
+    }
+    return std::nullopt;
 }
 
 co::pythoncompute::ReplyResult

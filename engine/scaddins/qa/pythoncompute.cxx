@@ -10,10 +10,12 @@
  */
 
 #include <test/bootstrapfixture.hxx>
+#include <test/cppunitasserthelper.hxx>
 
 #include <com/sun/star/beans/PropertyAttribute.hpp>
 #include <com/sun/star/beans/XPropertyContainer.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
+#include <com/sun/star/beans/XPropertySetInfo.hpp>
 #include <com/sun/star/document/DocumentProperties.hpp>
 #include <com/sun/star/document/XDocumentProperties.hpp>
 #include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
@@ -41,6 +43,7 @@
 #include <comphelper/processfactory.hxx>
 #include <cppuhelper/implbase.hxx>
 #include <formula/errorcodes.hxx>
+#include <o3tl/cppunittraitshelper.hxx>
 #include <o3tl/safeint.hxx>
 #include <rtl/crc.h>
 #include <rtl/ref.hxx>
@@ -2269,6 +2272,89 @@ evalPy(const cpo::uno::Reference<org::collaboraoffice::sheet::addin::XPythonComp
     return xVol;
 }
 
+/** Decodes a JSON string value by parsing it inside a JsonWriter array. */
+std::string parseJsonString(std::string_view rJson)
+{
+    tools::JsonWriter aWrap;
+    {
+        auto aArr = aWrap.startArray("v");
+        aWrap.putRaw(rJson);
+    }
+    std::stringstream aStream(aWrap.finishAndGetAsStdString());
+    boost::property_tree::ptree aTree;
+    boost::property_tree::read_json(aStream, aTree);
+    const boost::property_tree::ptree& rArr = aTree.get_child("v");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), rArr.size());
+    return rArr.front().second.get_value<std::string>();
+}
+
+/** Asserts that findUnpairedSurrogate reports {sArgument, nUnit} for (rCode, PythonInitScript,
+ *  rData) and that getPy(cellA1(), xDoc, rCode, rData) is refused: nothing is queued, and the
+ *  volatile is a finished #VALUE! with a non-empty reason. Calling again gives the same volatile
+ *  and still queues nothing. */
+uno::Reference<sheet::XVolatileResult> assertRefused(
+    const cpo::uno::Reference<org::collaboraoffice::sheet::addin::XPythonComputeFunctions>& xPy,
+    std::u16string_view sArgument, sal_Unicode nUnit, const OUString& rCode,
+    const cpo::uno::Sequence<cpo::uno::Any>& rData = {},
+    const uno::Reference<beans::XPropertySet>& xDoc = {})
+{
+    OUString aInitScript;
+    const uno::Reference<document::XDocumentPropertiesSupplier> xSupplier(xDoc, uno::UNO_QUERY);
+    if (xSupplier.is())
+    {
+        const uno::Reference<document::XDocumentProperties> xProps
+            = xSupplier->getDocumentProperties();
+        if (xProps.is())
+        {
+            const uno::Reference<beans::XPropertySet> xUser(xProps->getUserDefinedProperties(),
+                                                            uno::UNO_QUERY);
+            if (xUser.is())
+            {
+                const uno::Reference<beans::XPropertySetInfo> xInfo = xUser->getPropertySetInfo();
+                if (xInfo.is() && xInfo->hasPropertyByName(u"PythonInitScript"_ustr))
+                    xUser->getPropertyValue(u"PythonInitScript"_ustr) >>= aInitScript;
+            }
+        }
+    }
+    const std::string aMsg
+        = std::string(OUStringToOString(sArgument, RTL_TEXTENCODING_UTF8)) + " U+"
+          + std::string(OString::number(nUnit, 16).toAsciiUpperCase());
+    const std::optional<co::pythoncompute::UnpairedSurrogate> oFound
+        = co::pythoncompute::findUnpairedSurrogate(rCode, aInitScript, rData);
+    CPPUNIT_ASSERT_MESSAGE(aMsg, oFound.has_value());
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg, sArgument, oFound->argument);
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg, nUnit, oFound->unit);
+
+    const uno::Reference<sheet::XVolatileResult> xVol = callPy(xPy, rCode, rData, xDoc);
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg, 0, pythoncompute_queued_count_for_tests());
+    CPPUNIT_ASSERT_MESSAGE(aMsg, takeLastEmit().id.isEmpty());
+    rtl::Reference<CapturingResultListener> xListener(new CapturingResultListener);
+    xVol->addResultListener(xListener);
+    double fError = 0.0;
+    CPPUNIT_ASSERT_MESSAGE(aMsg, xListener->last() >>= fError);
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg, FormulaError::NoValue, GetDoubleErrorValue(fError));
+    const org::collaboraoffice::sheet::VolatileResultDetail aDetail = detailOf(xVol);
+    CPPUNIT_ASSERT_MESSAGE(aMsg, !aDetail.Reason.isEmpty());
+    CPPUNIT_ASSERT_MESSAGE(aMsg, aDetail.Details.isEmpty());
+    CPPUNIT_ASSERT_MESSAGE(aMsg, !isPendingNow(xVol));
+    // The same arguments give the same object, and still no request.
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg, xVol.get(), callPy(xPy, rCode, rData, xDoc).get());
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg, 0, pythoncompute_queued_count_for_tests());
+    return xVol;
+}
+
+/** Calls getPy(cellA1(), xDoc, rCode, rData), asserts that it queued one request, and returns
+ *  it. */
+TakenRequest assertSent(
+    const cpo::uno::Reference<org::collaboraoffice::sheet::addin::XPythonComputeFunctions>& xPy,
+    const OUString& rCode, const cpo::uno::Sequence<cpo::uno::Any>& rData = {},
+    const uno::Reference<beans::XPropertySet>& xDoc = {})
+{
+    callPy(xPy, rCode, rData, xDoc);
+    CPPUNIT_ASSERT_EQUAL(1, pythoncompute_queued_count_for_tests());
+    return takeLastEmit();
+}
+
 // Volatile error detail
 
 // The reason a reply gives for an error should stay on the volatile. A pending result and a
@@ -2984,6 +3070,179 @@ CPPUNIT_TEST_FIXTURE(Test, test_documentInitScriptOverCap)
     callPy(mxPy, u"result=atcap"_ustr, {}, xAtCap);
     CPPUNIT_ASSERT_EQUAL(1, pythoncompute_queued_count_for_tests());
     CPPUNIT_ASSERT(!takeLastEmit().id.isEmpty());
+}
+
+// Valid UTF-16 and surrogate pairs
+CPPUNIT_TEST_FIXTURE(Test, test_surrogatePairIsSent)
+{
+    // Passes without this change; guards the pair and range-edge boundaries of
+    // firstUnpairedSurrogate. A surrogate pair is one character: code, data and the init script
+    // that hold one are sent, with the character as its four UTF-8 bytes.
+    const OUString sPair(u"\U0001F600"_ustr);
+    const std::string aPairUtf8("\xF0\x9F\x98\x80");
+    const OUString sCode(u"result=data"_ustr);
+    CPPUNIT_ASSERT_EQUAL("a" + aPairUtf8, assertSent(mxPy, "a" + sPair).code);
+    CPPUNIT_ASSERT_EQUAL(aPairUtf8,
+                         parseJsonString(assertSent(mxPy, sCode, { cpo::uno::Any(sPair) }).data));
+
+    // A range that holds the pair is sent too.
+    const cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aPairGrid{
+        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(sPair) },
+    };
+    assertSent(mxPy, sCode, { cpo::uno::Any(aPairGrid) });
+
+    const rtl::Reference<FakeDocument> xPairInit(new FakeDocument);
+    xPairInit->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(sPair));
+    CPPUNIT_ASSERT_EQUAL(aPairUtf8,
+                         assertSent(mxPy, sCode, {}, xPairInit).initScript.value_or("(none)"));
+}
+
+// Error cases: unpaired UTF-16 surrogates
+CPPUNIT_TEST_FIXTURE(Test, test_unpairedSurrogateInCodeIsRefused)
+{
+    // An unpaired surrogate has no UTF-8 form. Code that holds one is not queued: the cell
+    // finishes with #VALUE! whose reason is non-empty, and findUnpairedSurrogate reports the
+    // argument and the first unpaired unit.
+    const OUString sHigh(u'\xD83D');
+    const OUString sLow(u'\xDE00');
+    const OUString sPair = sHigh + sLow; // U+1F600
+
+    // A high unit at the end, in the middle, alone, and before a pair.
+    const uno::Reference<sheet::XVolatileResult> xRefusedEnd
+        = assertRefused(mxPy, u"code", u'\xD83D', "a" + sHigh);
+    // The UTF-8 conversion drops a trailing lone surrogate, so "a" and "a" + sHigh share their
+    // bytes; hashing the surrogate in the cache key keeps the valid request "a" distinct while
+    // xRefusedEnd is alive in the cache.
+    CPPUNIT_ASSERT_EQUAL(std::string("a"), assertSent(mxPy, u"a"_ustr).code);
+    CPPUNIT_ASSERT_EQUAL(xRefusedEnd.get(), callPy(mxPy, "a" + sHigh).get());
+    // A different cell with the same refused code gets its own volatile and still queues nothing.
+    CPPUNIT_ASSERT(callPy(mxPy, "a" + sHigh, {}, {}, table::CellAddress(0, 1, 0)).get()
+                   != xRefusedEnd.get());
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+    assertRefused(mxPy, u"code", u'\xD83D', "a" + sHigh + "b");
+    const uno::Reference<sheet::XVolatileResult> xRefusedHigh
+        = assertRefused(mxPy, u"code", u'\xD83D', sHigh);
+    assertRefused(mxPy, u"code", u'\xD83D', sHigh + sHigh + sLow);
+    // A low unit alone, before a high one, and after a pair; a high unit after a pair.
+    assertRefused(mxPy, u"code", u'\xDE00', sLow);
+    assertRefused(mxPy, u"code", u'\xDE00', sLow + sHigh);
+    assertRefused(mxPy, u"code", u'\xDE00', sPair + sLow);
+    assertRefused(mxPy, u"code", u'\xD83D', sPair + sHigh);
+    // A character from just below the surrogate ranges, before the unit.
+    assertRefused(mxPy, u"code", u'\xD83D', u"\uD55C" + sHigh);
+
+    // The first and last unit of the high and of the low range.
+    const uno::Reference<sheet::XVolatileResult> xRefusedD800
+        = assertRefused(mxPy, u"code", u'\xD800', OUString(u'\xD800'));
+    // Distinct trailing lone surrogates both convert to no UTF-8 bytes, yet get distinct cache
+    // entries.
+    CPPUNIT_ASSERT(xRefusedHigh.get() != xRefusedD800.get());
+    assertRefused(mxPy, u"code", u'\xDBFF', OUString(u'\xDBFF'));
+    assertRefused(mxPy, u"code", u'\xDC00', OUString(u'\xDC00'));
+    assertRefused(mxPy, u"code", u'\xDFFF', OUString(u'\xDFFF'));
+}
+
+CPPUNIT_TEST_FIXTURE(Test, test_unpairedSurrogateInDataIsRefused)
+{
+    // A data argument whose text holds an unpaired surrogate is refused like code, in each shape
+    // of data that carries text, and whether it is the first argument or a later one.
+    const OUString sHigh(u'\xD83D');
+    const OUString sLow(u'\xDE00');
+    const OUString sCode(u"result=data"_ustr);
+    const cpo::uno::Any aBad(sHigh);
+    const cpo::uno::Sequence<cpo::uno::Any> aFlat{ cpo::uno::Any(1.0), aBad };
+    const cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aGrid{
+        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(1.0), cpo::uno::Any(u"x"_ustr) },
+        cpo::uno::Sequence<cpo::uno::Any>{ cpo::uno::Any(), aBad },
+    };
+    const cpo::uno::Sequence<OUString> aStrings{ u"x"_ustr, sHigh };
+    for (const cpo::uno::Any& rArg :
+         { aBad, cpo::uno::Any(aFlat), cpo::uno::Any(aGrid), cpo::uno::Any(aStrings) })
+    {
+        assertRefused(mxPy, u"data", u'\xD83D', sCode, { rArg });
+        assertRefused(mxPy, u"data", u'\xD83D', sCode, { cpo::uno::Any(u"x"_ustr), rArg });
+    }
+
+    // A low surrogate after a valid pair in text data is refused too.
+    assertRefused(mxPy, u"data", u'\xDE00', sCode, { cpo::uno::Any(sHigh + sLow + sLow) });
+}
+
+CPPUNIT_TEST_FIXTURE(Test, test_unpairedSurrogateInInitScriptIsRefused)
+{
+    // A PythonInitScript that holds an unpaired surrogate is refused. findUnpairedSurrogate
+    // reports the first argument that holds one, in the order code, init script, data.
+    const OUString sHigh(u'\xD83D');
+    const OUString sCode(u"result=data"_ustr);
+    const OUString sBadInit(u"x='\xDE00'"_ustr);
+    const rtl::Reference<FakeDocument> xBadInit(new FakeDocument);
+    xBadInit->setUserProperty(u"PythonInitScript"_ustr, cpo::uno::Any(sBadInit));
+    const uno::Reference<sheet::XVolatileResult> xBadInitVol
+        = assertRefused(mxPy, u"PythonInitScript", u'\xDE00', sCode, {}, xBadInit);
+    assertRefused(mxPy, u"PythonInitScript", u'\xDE00', sCode, { cpo::uno::Any(sHigh) }, xBadInit);
+    assertRefused(mxPy, u"code", u'\xD83D', sCode + sHigh, {}, xBadInit);
+    assertRefused(mxPy, u"code", u'\xD83D', sCode + sHigh,
+                  { cpo::uno::Any(OUString(u'\xD800')) }, xBadInit);
+
+    // An init script over its cap is refused for its size, before its text is checked.
+    const rtl::Reference<FakeDocument> xOver(new FakeDocument);
+    xOver->setUserProperty(u"PythonInitScript"_ustr,
+                           cpo::uno::Any(OUString(RepeatedUChar('a', 65537) + sBadInit)));
+    const uno::Reference<sheet::XVolatileResult> xOverVol = callPy(mxPy, sCode, {}, xOver);
+    CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+    const OUString sOverReason = detailOf(xOverVol).Reason;
+    CPPUNIT_ASSERT(!sOverReason.isEmpty());
+    // Same surrogate as xBadInit, so the surrogate check would give xBadInitVol's reason.
+    CPPUNIT_ASSERT(sOverReason != detailOf(xBadInitVol).Reason);
+}
+
+CPPUNIT_TEST_FIXTURE(Test, test_unpairedSurrogateIsNotRunAgain)
+{
+    // A refused call never queues: not in a shared session, where a finished result may run
+    // again, not after its reset, not on hard recalc, and not after the retry window, when the
+    // call is refused again. The caller is mxShared, so the second leg of the loop asks for the
+    // shared session.
+    const OUString sCode = u"result=" + OUStringChar(u'\xD800');
+    for (int nSession : { 0, 1 })
+    {
+        pythoncompute_reset_for_tests();
+        setKitSession(nSession ? "document" : "isolated");
+        const uno::Reference<sheet::XVolatileResult> xVol = evalPy(mxPy, 0, sCode, {}, mxShared);
+        rtl::Reference<CapturingResultListener> xVolListener(new CapturingResultListener);
+        xVol->addResultListener(xVolListener);
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xVolListener->count());
+        for (int i = 0; i < 3; ++i)
+            CPPUNIT_ASSERT_EQUAL(xVol.get(), evalPy(mxPy, 0, sCode, {}, mxShared).get());
+        pythoncompute_session_reset();
+        CPPUNIT_ASSERT_EQUAL(xVol.get(), evalPy(mxPy, 0, sCode, {}, mxShared).get());
+        CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+
+        // Sheet-0 hard recalc reuses the volatile and defers its #VALUE! notification without
+        // queueing a request.
+        const uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHard(
+            xVol, uno::UNO_QUERY_THROW);
+        xHard->invalidateForHardRecalc(0);
+        CPPUNIT_ASSERT_EQUAL(xVol.get(), evalPy(mxPy, 0, sCode, {}, mxShared).get());
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xVolListener->count());
+        Scheduler::ProcessEventsToIdle();
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xVolListener->count());
+        double fHardError = 0.0;
+        CPPUNIT_ASSERT(xVolListener->last() >>= fHardError);
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fHardError));
+        CPPUNIT_ASSERT(!detailOf(xVol).Reason.isEmpty());
+        CPPUNIT_ASSERT(!isPendingNow(xVol));
+        CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+
+        pythoncompute_set_retry_ms_for_tests(0);
+        const uno::Reference<sheet::XVolatileResult> xAgain = evalPy(mxPy, 0, sCode, {}, mxShared);
+        CPPUNIT_ASSERT(xAgain.get() != xVol.get());
+        rtl::Reference<CapturingResultListener> xListener(new CapturingResultListener);
+        xAgain->addResultListener(xListener);
+        double fError = 0.0;
+        CPPUNIT_ASSERT(xListener->last() >>= fError);
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fError));
+        CPPUNIT_ASSERT(!detailOf(xAgain).Reason.isEmpty());
+        CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
+    }
 }
 
 // Build an ok reply for request "1" with data_b64 entries aImages and optional number oResult.
