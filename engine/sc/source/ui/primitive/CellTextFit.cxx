@@ -28,6 +28,7 @@
 #include <svl/numformat.hxx>
 #include <svl/zforlist.hxx>
 #include <svl/zformat.hxx>
+#include <tools/gen.hxx>
 #include <tools/long.hxx>
 #include <unotools/localedatawrapper.hxx>
 
@@ -64,6 +65,15 @@ bool isCellContentHidden(const ScDocument& rDocument, const ScAddress& rAddress,
         return true;
     return bShowFormulas && pProtection->GetHideFormula()
            && rDocument.GetCellType(rAddress) == CELLTYPE_FORMULA;
+}
+
+basegfx::B2DSize fitToAspect(double fWidth, double fHeight, const Size& rPrefSize)
+{
+    if (rPrefSize.IsEmpty())
+        return { fWidth, fHeight };
+    if (fWidth * rPrefSize.Height() > fHeight * rPrefSize.Width())
+        return { fHeight * rPrefSize.Width() / rPrefSize.Height(), fHeight };
+    return { fWidth, fWidth * rPrefSize.Height() / rPrefSize.Width() };
 }
 
 bool isAvailableForOverflow(ScDocument& rDocument, const ScAddress& rAddress, bool bTabProtected,

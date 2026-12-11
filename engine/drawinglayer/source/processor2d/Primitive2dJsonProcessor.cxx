@@ -1996,6 +1996,8 @@ void Primitive2dJsonProcessor::processPrimitive(const BasePrimitive2D& rBasePrim
             {
                 mrWriter.put("type", "graphic");
                 mrWriter.put("vector", true);
+                // Write the axis-aligned bounds of the graphic frame.
+                writeBoundsScaled(rPrimitive);
 
                 Primitive2DContainer aContainer;
                 rPrimitive.get2DDecomposition(aContainer, maViewInformation2D);

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <address.hxx>
+#include <basegfx/vector/b2dsize.hxx>
 #include <rtl/ustring.hxx>
 #include <sal/types.h>
 #include <svl/languageoptions.hxx>
@@ -23,6 +24,7 @@
 
 class EditEngine;
 class ScDocument;
+class Size;
 struct ScRefCellValue;
 
 namespace sc
@@ -37,6 +39,10 @@ using TextMeasure = std::function<double(const OUString&)>;
 /// printing flag of the cell counts too.
 bool isCellContentHidden(const ScDocument& rDocument, const ScAddress& rAddress, bool bTabProtected,
                          bool bShowFormulas, bool bPrint);
+
+/// Get the largest size within fWidth by fHeight that has the aspect ratio of rPrefSize.
+/// Keep fWidth by fHeight unchanged when rPrefSize is empty.
+basegfx::B2DSize fitToAspect(double fWidth, double fHeight, const Size& rPrefSize);
 
 /// Whether text can overflow into the cell: it shows no content and is not part of a merged area.
 bool isAvailableForOverflow(ScDocument& rDocument, const ScAddress& rAddress, bool bTabProtected,

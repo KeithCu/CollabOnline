@@ -134,6 +134,19 @@ namespace cool {
 		];
 	}
 
+	/// Lay an upright image from its far edge back to its start, over the same stretch. Drawn
+	/// mirrored left to right, the image then shows upright at the mirrored place. A rotated or
+	/// sheared image stays as it is. A vector image has no matrix: its children are turned about
+	/// the middle of its bounds instead.
+	function mirrorImage(image: Record<string, unknown>): void {
+		const matrix = image.matrix as number[] | undefined;
+		if (!Array.isArray(matrix) || matrix.length !== 6) return;
+		const [a, b, c, d, e, f] = matrix;
+		if (b !== 0 || c !== 0) return;
+		// The subtraction from zero keeps an axis of zero as 0 and not -0.
+		image.matrix = [0 - a, 0, 0, d, e + a, f];
+	}
+
 	/// A copy of the primitives with each text run laid from its far end, as for a block shown
 	/// mirrored left to right.
 	export function calcMirroredTextRuns(primitives: Primitive[]): Primitive[] {
@@ -393,9 +406,39 @@ namespace cool {
 				} else if (textTypes.has(type) || imageTypes.has(type))
 					placed.matrix = [a, b, c, d, x, y];
 				if (this.frame.mirrored && textTypes.has(type)) mirrorTextRun(placed);
+				// The image result of a cell is a graphic. Another image, such as an icon, is
+				// drawn as the block is.
+				else if (this.frame.mirrored && type === GraphicPrimitive.type)
+					mirrorImage(placed);
 			}
 
 			this.shapes(source, placed, axes);
+
+			// The bounds of a vector image are the frame of the picture. Turned about the middle
+			// of the bounds, which the mirrored block turns back, its children show upright at
+			// the mirrored place, so inside the turn they are placed as in a block shown as it
+			// is. The kit sends bounds with every vector graphic.
+			const bounds = placed.bounds as number[] | undefined;
+			if (
+				this.frame.mirrored &&
+				type === GraphicPrimitive.type &&
+				source.vector === true &&
+				primitive.children &&
+				Array.isArray(bounds) &&
+				bounds.length === 4
+			) {
+				const upright = new Placer({ ...this.frame, mirrored: false });
+				placed.children = [
+					{
+						type: TransformPrimitive.type,
+						matrix: [-1, 0, 0, 1, bounds[0] + bounds[2], 0],
+						children: upright.primitives(primitive.children, axes, borders),
+					} as unknown as Primitive,
+				];
+				// The return is deliberate: a graphic has no border line or decoration, and the
+				// steps below would place its children again with the mirrored placer.
+				return placed as unknown as Primitive;
+			}
 
 			// A border line with a slanted end, as in a leaning cell, comes as a filled shape.
 			if (
@@ -628,7 +671,7 @@ namespace cool {
 	/// The block with its parts placed at the sheet zoom and its joined layers left empty. The
 	/// shifts are those the block predates: its content is placed where its cells moved, and the
 	/// rows that were removed are left out. A mirrored block has its text runs laid from their
-	/// far ends.
+	/// far ends and its graphic images turned upright.
 	export function calcPlacedBlock(
 		block: CalcBlockEntry<CalcCellRect>,
 		geometry: SheetGeometry,

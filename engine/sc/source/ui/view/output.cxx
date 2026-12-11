@@ -36,6 +36,7 @@
 #include <vcl/lineinfo.hxx>
 #include <vcl/gradient.hxx>
 #include <vcl/settings.hxx>
+#include <vcl/graph.hxx>
 #include <vcl/pdf/PDFNote.hxx>
 #include <svx/unoapi.hxx>
 #include <sal/log.hxx>
@@ -65,10 +66,14 @@
 
 #include <MatrixFormulas.hxx>
 #include <SparklineRenderer.hxx>
+#include <CellTextFit.hxx>
 #include <colorscale.hxx>
 
 #include <math.h>
+#include <algorithm>
+#include <limits>
 #include <memory>
+#include <unordered_set>
 
 using namespace com::sun::star;
 
@@ -2454,6 +2459,197 @@ void ScOutputData::DrawSparklines(vcl::RenderContext& rRenderContext)
         nPosY += pThisRowInfo->nHeight;
     }
 
+}
+
+// Get the rectangle in RowInfo device units for cell nX at (nPosX, nPosY), or its whole merged
+// range rooted at (nOriginX, nOriginY). nPosX is the cell's leading edge in reading direction.
+tools::Rectangle ScOutputData::GetMergedCellRect(SCCOL nX, const RowInfo& rRowInfo,
+                                                 tools::Long nPosX, tools::Long nPosY,
+                                                 SCCOL nOriginX, SCROW nOriginY) const
+{
+    Size aBefore;
+    Size aSize(mpRowInfo[0].basicCellInfo(nX).nWidth, rRowInfo.nHeight);
+    const ScCellInfo& rInfo = rRowInfo.cellInfo(nX);
+    if (rInfo.bHOverlapped || rInfo.bVOverlapped || rInfo.bMerged)
+    {
+        // Match FillInfo scaling (clamped to sal_uInt16::max). Visible 0-twip columns measure 0
+        // here rather than 1.
+        const auto getColumnPixels = [this](SCCOL nCol) {
+            return std::min<tools::Long>(
+                ScGlobal::TwipsToPixel(mpDoc->GetColWidth(nCol, mnTab), mnPPTX),
+                std::numeric_limits<sal_uInt16>::max());
+        };
+        // Sum rounded row heights across [nStartRow, nEndRow] by contiguous equal-height spans.
+        const auto getRowsPixels = [this](SCROW nStartRow, SCROW nEndRow) {
+            tools::Long nHeight = 0;
+            for (SCROW nRow = nStartRow; nRow <= nEndRow;)
+            {
+                SCROW nLastSame = nRow;
+                const tools::Long nOneHeight = std::min<tools::Long>(
+                    ScGlobal::TwipsToPixel(
+                        mpDoc->GetRowHeight(nRow, mnTab, nullptr, &nLastSame), mnPPTY),
+                    std::numeric_limits<sal_uInt16>::max());
+                nLastSame = std::clamp(nLastSame, nRow, nEndRow);
+                nHeight += nOneHeight * (nLastSame - nRow + 1);
+                nRow = nLastSame + 1;
+            }
+            return nHeight;
+        };
+        const ScMergeAttr& rMerge = mpDoc->GetAttr(nOriginX, nOriginY, mnTab, ATTR_MERGE);
+        const SCCOL nEndX = std::min<SCCOL>(
+            nOriginX + std::max<SCCOL>(rMerge.GetColMerge(), 1) - 1, mpDoc->MaxCol());
+        const SCROW nEndY = std::min<SCROW>(
+            nOriginY + std::max<SCROW>(rMerge.GetRowMerge(), 1) - 1, mpDoc->MaxRow());
+
+        for (SCCOL nCol = nOriginX; nCol < nX; ++nCol)
+            aBefore.AdjustWidth(getColumnPixels(nCol));
+        aBefore.setHeight(getRowsPixels(nOriginY, rRowInfo.nRowNo - 1));
+
+        aSize = Size(0, getRowsPixels(nOriginY, nEndY));
+        for (SCCOL nCol = nOriginX; nCol <= nEndX; ++nCol)
+            aSize.AdjustWidth(getColumnPixels(nCol));
+    }
+    // On right-to-left sheets nPosX is the right edge while vertical coordinates stay unchanged.
+    const tools::Long nStartX = mbLayoutRTL ? nPosX + aBefore.Width() : nPosX - aBefore.Width();
+    return tools::Rectangle(Point(mbLayoutRTL ? nStartX - aSize.Width() + 1 : nStartX,
+                                  nPosY - aBefore.Height()),
+                            aSize);
+}
+
+namespace
+{
+// Draw rGraphic centered in rCell while keeping its aspect ratio.
+void drawCellImage(vcl::RenderContext& rRenderContext, const Graphic& rGraphic,
+                   const tools::Rectangle& rCell)
+{
+    const basegfx::B2DSize aFit
+        = sc::fitToAspect(rCell.GetWidth(), rCell.GetHeight(), rGraphic.GetPrefSize());
+    const Size aSize(std::max<tools::Long>(1, static_cast<tools::Long>(aFit.getWidth())),
+                     std::max<tools::Long>(1, static_cast<tools::Long>(aFit.getHeight())));
+    rGraphic.Draw(rRenderContext,
+                  Point(rCell.Left() + (rCell.GetWidth() - aSize.Width()) / 2,
+                        rCell.Top() + (rCell.GetHeight() - aSize.Height()) / 2),
+                  aSize);
+}
+}
+
+// Draw formula cell image results. Callers must calculate in-view cells or run DrawStrings first
+// because in-view cells use GetRawGraphic(). Out-of-view merged origins call GetGraphic() here.
+void ScOutputData::DrawCellImages(vcl::RenderContext& rRenderContext)
+{
+    // Show Formula displays formula text instead of images, including when printing.
+    if (mbShowFormulas)
+        return;
+
+    // Mark cell images as artifacts in tagged PDF because they have no alternative text.
+    vcl::PDFExtOutDevData* pPDF = dynamic_cast<vcl::PDFExtOutDevData*>(mpDev->GetExtOutDevData());
+    const bool bTaggedPDF = pPDF && pPDF->GetIsExportTaggedPDF();
+
+    // Intersect the clip with the output area to bound overflowing merged images, and open the
+    // tagged-PDF artifact lazily on the first drawn image.
+    const tools::Rectangle aArea(
+        Point(mbLayoutRTL ? mnScrX + mnMirrorW - mnScrW : mnScrX, mnScrY), Size(mnScrW, mnScrH));
+    bool bStarted = false;
+    const auto startDrawing = [&bStarted, bTaggedPDF, pPDF, &rRenderContext, &aArea]()
+    {
+        if (bStarted)
+            return;
+        bStarted = true;
+        if (bTaggedPDF)
+            pPDF->WrapBeginStructureElement(vcl::pdf::StructElement::NonStructElement);
+        rRenderContext.Push(vcl::PushFlags::CLIPREGION);
+        rRenderContext.IntersectClipRegion(aArea);
+    };
+
+    tools::Long nInitPosX = mnScrX;
+    if ( mbLayoutRTL )
+        nInitPosX += mnMirrorW - 1;              // GetMergedCellRect adds the 1 back
+    tools::Long nLayoutSign = mbLayoutRTL ? -1 : 1;
+
+    // Reserve one device unit (one pixel on screen or print) at the far horizontal and bottom
+    // edges for grid lines. On right-to-left sheets the far horizontal edge is the left side.
+    tools::Long nOneX = 1;
+    tools::Long nOneY = 1;
+    if (!mbMetaFile && meType != OUTTYPE_WINDOW)
+    {
+        const Size aOnePixel = rRenderContext.PixelToLogic(Size(1, 1));
+        nOneX = aOnePixel.Width();
+        nOneY = aOnePixel.Height();
+    }
+
+    // Track drawn formula cells to paint each merged range once.
+    std::unordered_set<const ScFormulaCell*> aDrawn;
+    tools::Long nPosY = mnScrY;
+    for (SCSIZE nArrY=1; nArrY+1<mnArrCount; nArrY++)
+    {
+        RowInfo* pThisRowInfo = &mpRowInfo[nArrY];
+        if ( pThisRowInfo->bChanged )
+        {
+            tools::Long nPosX = nInitPosX;
+            for (SCCOL nX=mnX1; nX<=mnX2; nX++)
+            {
+                const ScCellInfo& rInfo = pThisRowInfo->cellInfo(nX);
+                SCCOL nOverX = nX;
+                SCROW nOverY = pThisRowInfo->nRowNo;
+                const ScFormulaCell* pCell = nullptr;
+                const Graphic* pGraphic = nullptr;
+                // Resolve the merge origin when the first visible cell of a merge is overlapped.
+                if (rInfo.bHOverlapped || rInfo.bVOverlapped)
+                {
+                    if (GetMergeOrigin(nX, pThisRowInfo->nRowNo, nArrY, nOverX, nOverY,
+                                       !mpRowInfo[nArrY - 1].bChanged))
+                    {
+                        if (ScFormulaCell* pOrigin
+                            = mpDoc->GetFormulaCell(ScAddress(nOverX, nOverY, mnTab)))
+                        {
+                            pCell = pOrigin;
+                            pGraphic = pOrigin->GetGraphic();
+                        }
+                    }
+                }
+                // Skip in-view cells with bEmptyCellText (hidden by protection or print).
+                else if (rInfo.maCell.getType() == CELLTYPE_FORMULA
+                         && !pThisRowInfo->basicCellInfo(nX).bEmptyCellText)
+                {
+                    pCell = rInfo.maCell.getFormula();
+                    pGraphic = pCell->GetRawGraphic();
+                }
+
+                // Skip the cell being edited and check the origin's own protection or hide-print
+                // flags, which an overlapped cell's bEmptyCellText lacks. Non-numeric image cells
+                // cannot be hidden by data bars or icon sets.
+                if (pGraphic && !(mbEditMode && nOverX == mnEditCol && nOverY == mnEditRow)
+                    && !sc::isCellContentHidden(*mpDoc, pCell->aPos, mbTabProtected,
+                                                mbShowFormulas, meType == OUTTYPE_PRINTER)
+                    && aDrawn.insert(pCell).second)
+                {
+                    const tools::Rectangle aRange
+                        = GetMergedCellRect(nX, *pThisRowInfo, nPosX, nPosY, nOverX, nOverY);
+                    const Size aSize(aRange.GetWidth() - nOneX, aRange.GetHeight() - nOneY);
+                    if (aSize.Width() > 0 && aSize.Height() > 0)
+                    {
+                        startDrawing();
+                        drawCellImage(
+                            rRenderContext, *pGraphic,
+                            tools::Rectangle(
+                                Point(mbLayoutRTL ? aRange.Left() + nOneX : aRange.Left(),
+                                      aRange.Top()),
+                                aSize));
+                    }
+                }
+
+                nPosX += mpRowInfo[0].basicCellInfo(nX).nWidth * nLayoutSign;
+            }
+        }
+        nPosY += pThisRowInfo->nHeight;
+    }
+
+    if (bStarted)
+    {
+        rRenderContext.Pop();
+        if (bTaggedPDF)
+            pPDF->EndStructureElement();
+    }
 }
 
 //TODO: moggi Need to check if this can't be written simpler

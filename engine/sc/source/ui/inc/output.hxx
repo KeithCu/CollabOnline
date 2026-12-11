@@ -301,6 +301,8 @@ private:
 
     bool            GetMergeOrigin( SCCOL nX, SCROW nY, SCSIZE nArrY,
                                     SCCOL& rOverX, SCROW& rOverY, bool bVisRowChanged );
+    tools::Rectangle GetMergedCellRect( SCCOL nX, const RowInfo& rRowInfo, tools::Long nPosX,
+                                        tools::Long nPosY, SCCOL nOriginX, SCROW nOriginY ) const;
     bool IsEmptyCellText( const RowInfo* pThisRowInfo, SCCOL nX, SCROW nY );
     void GetVisibleCell( SCCOL nCol, SCROW nRow, SCTAB nTab, ScRefCellValue& rCell );
 
@@ -492,6 +494,8 @@ public:
     void    DrawFormulaErrorMarks(vcl::RenderContext& rRenderContext);
     void    AddPDFNotes();
     void    DrawSparklines(vcl::RenderContext& rRenderContext);
+    /// Draw formula cell image results.
+    void    DrawCellImages(vcl::RenderContext& rRenderContext);
 };
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

@@ -95,6 +95,112 @@ describe('calcPlacedLayers', function () {
 		nodeassert.deepStrictEqual(text.advances, [100, 100]);
 	});
 
+	it('lays an upright image of a mirrored block from its far edge over the same stretch', function () {
+		// The image starts at 200 and is 600 wide. Drawn mirrored, the image laid back from 800
+		// shows upright over the same stretch.
+		const image = placed(
+			{
+				extras: [
+					{
+						type: 'graphic',
+						matrix: [[2, 600], 0, 0, [8, 100], [1, 400], [8, 0]],
+					} as unknown as cool.Primitive,
+				],
+			},
+			{ ...frame, mirrored: true },
+		).extras[0];
+
+		nodeassert.deepStrictEqual(image.matrix, [-600, 0, 0, 100, 800, 0]);
+	});
+
+	it('leaves a rotated image of a mirrored block as it is', function () {
+		// Only the origin of a rotated image is a position, so it is moved and not turned around.
+		// Passes without the mirroring of graphics; guards the check of mirrorImage that leaves
+		// an image with a turn or a shear, b or c not 0, as it is.
+		const image = placed(
+			{
+				extras: [
+					{
+						type: 'graphic',
+						matrix: [0, 100, -100, 0, [1, 400], [8, 0]],
+					} as unknown as cool.Primitive,
+				],
+			},
+			{ ...frame, mirrored: true },
+		).extras[0];
+
+		nodeassert.deepStrictEqual(image.matrix, [0, 100, -100, 0, 200, 0]);
+	});
+
+	it('places a bitmap of a mirrored block as in a block shown as it is', function () {
+		// Only the image result of a cell, a graphic, is laid from its far edge. An icon is a
+		// bitmap and keeps the place of a block shown as it is. Passes without the mirroring of
+		// graphics; guards the check that mirrors only a primitive of the graphic type.
+		const image = placed(
+			{
+				background: [
+					{
+						type: 'bitmap',
+						matrix: [[2, 600], 0, 0, [8, 100], [1, 400], [8, 0]],
+					} as unknown as cool.Primitive,
+				],
+			},
+			{ ...frame, mirrored: true },
+		).background[0];
+
+		nodeassert.deepStrictEqual(image.matrix, [600, 0, 0, 100, 200, 0]);
+	});
+
+	// A vector image, as a metafile, has bounds and children and no matrix. Its bounds run from
+	// 200 to 800 across and from 0 to 100 down, and it holds a fill and a text.
+	const vectorImage = {
+		type: 'graphic',
+		vector: true,
+		bounds: [
+			[1, 400],
+			[8, 0],
+			[2, 600],
+			[8, 100],
+		],
+		children: [
+			{
+				type: 'polyPolygonColor',
+				color: '#ff0000',
+				path: 'M1:400,8:0L2:600,8:0L2:600,8:100L1:400,8:100Z',
+			},
+			{
+				type: 'textSimplePortion',
+				text: '12',
+				matrix: [200, 0, 0, 200, [1, 400], [8, 60]],
+				advances: [100, 100],
+			},
+		],
+	} as unknown as cool.Primitive;
+
+	it('turns the children of a vector image of a mirrored block about its middle', function () {
+		// The turn about the middle of the bounds, 200 + 800 across, is turned back by the
+		// mirrored block, so the children show upright where the block puts the image.
+		const image = placed(
+			{ extras: [vectorImage] },
+			{ ...frame, mirrored: true },
+		).extras[0];
+
+		nodeassert.strictEqual(image.children.length, 1);
+		const turn = image.children[0];
+		nodeassert.strictEqual(turn.type, 'transform');
+		nodeassert.deepStrictEqual(turn.matrix, [-1, 0, 0, 1, 1000, 0]);
+		nodeassert.strictEqual(
+			turn.children[0].path,
+			'M200 0L800 0L800 100L200 100Z',
+		);
+		// The text inside the turn reads forward already, so it is not laid from its far end,
+		// which would give [-200, 0, 0, 200, 400, 60].
+		nodeassert.deepStrictEqual(
+			turn.children[1].matrix,
+			[200, 0, 0, 200, 200, 60],
+		);
+	});
+
 	it('places a fill of a mirrored block as in a block shown as it is', function () {
 		const fill = placed(
 			{

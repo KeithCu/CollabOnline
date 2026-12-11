@@ -15,7 +15,10 @@ namespace cool {
 	///
 	/// When vector is true, the graphic has been decomposed into the
 	/// children subtree. The children are already in slide coordinates
-	/// and render through the normal primitive pipeline.
+	/// and render through the normal primitive pipeline. bounds is the
+	/// frame of the picture as [minX, minY, maxX, maxY], its axis-aligned
+	/// bounding box, whose middle is the middle of the frame, so a mirror
+	/// turn about it keeps the picture in its place.
 	///
 	/// Otherwise the graphic is raster. The matrix maps the unit
 	/// square (0,0)-(1,1) to the destination bounds. The image
@@ -36,6 +39,7 @@ namespace cool {
 	export interface GraphicPrimitive extends Primitive, GraphicResource {
 		type: typeof GraphicPrimitive.type;
 		vector?: boolean;
+		bounds?: number[];
 		matrix?: number[];
 		width?: number;
 		height?: number;

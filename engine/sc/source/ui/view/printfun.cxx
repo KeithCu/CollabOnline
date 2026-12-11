@@ -617,6 +617,13 @@ void ScPrintFunc::DrawToDev(ScDocument& rDoc, OutputDevice* pDev, double /* nPri
 
     aOutputData.DrawEdit(!bMetaFile);
 
+    // Draw cell images over cell text using the grid and sparkline map mode.
+    if (!bMetaFile)
+        pDev->SetMapMode(aMode);
+    aOutputData.DrawCellImages(*pDev);
+    if (!bMetaFile)
+        pDev->SetMapMode(rViewData.GetLogicMode(rViewData.GetActivePart()));
+
     if (bDoGrid)
     {
         if (!bMetaFile)
@@ -1675,6 +1682,7 @@ void ScPrintFunc::PrintArea( SCCOL nX1, SCROW nY1, SCCOL nX2, SCROW nY2,
         aOutputData.DrawSparklines(*pDev);
         aOutputData.DrawStrings();
         aOutputData.DrawEdit(false);
+        aOutputData.DrawCellImages(*pDev);
     }
 
     if (aTableParam.bGrid)

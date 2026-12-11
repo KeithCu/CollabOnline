@@ -73,7 +73,7 @@ struct CellPrimitiveLayers
     drawinglayer::primitive2d::Primitive2DContainer maBorders;
     /// The text of the cells.
     drawinglayer::primitive2d::Primitive2DContainer maText;
-    /// Sparklines.
+    /// Sparklines and formula cell image results.
     drawinglayer::primitive2d::Primitive2DContainer maExtras;
     /// Formula marks, clip arrows, drop-down buttons.
     drawinglayer::primitive2d::Primitive2DContainer maMarks;

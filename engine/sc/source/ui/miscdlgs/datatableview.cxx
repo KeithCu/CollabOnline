@@ -268,6 +268,7 @@ void ScDataTableView::Paint(vcl::RenderContext& rRenderContext, const tools::Rec
     aOutput.DrawDocumentBackground();
     aOutput.DrawGrid(rRenderContext, true, false);
     aOutput.DrawStrings();
+    aOutput.DrawCellImages(rRenderContext);
 
     Color aFaceColor(rRenderContext.GetSettings().GetStyleSettings().GetFaceColor());
     rRenderContext.SetLineColor(aFaceColor);

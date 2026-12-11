@@ -51,6 +51,7 @@
 #include <drawinglayer/primitive2d/PolygonStrokePrimitive2D.hxx>
 #include <drawinglayer/primitive2d/bitmapprimitive2d.hxx>
 #include <drawinglayer/primitive2d/fillgradientprimitive2d.hxx>
+#include <drawinglayer/primitive2d/graphicprimitive2d.hxx>
 #include <drawinglayer/primitive2d/maskprimitive2d.hxx>
 #include <drawinglayer/primitive2d/textdecoratedprimitive2d.hxx>
 #include <drawinglayer/primitive2d/textenumsprimitive2d.hxx>
@@ -414,9 +415,11 @@ void CellPrimitiveBuilder::Impl::collect(SCCOL nStartColumn, SCROW nStartRow, SC
     placeShadows();
     // The border array of the info holds the borders by address; only their placing is left.
     placeBorders(aInfo, nStartColumn, nEndColumn);
-    buildText(aInfo);
+    // Collect sparklines before buildText adds cell images to maExtras, keeping images above
+    // sparklines.
     collectSparklines(aInfo);
     placeSparklines();
+    buildText(aInfo);
     collectMarks(aInfo);
     placeMarks();
     collectMergedAreas(aInfo);
@@ -1110,6 +1113,37 @@ void CellPrimitiveBuilder::Impl::addCellText(SCCOL nColumn, SCROW nRow, const Sc
     // A cell outside the range has no info from FillInfo, so its conditional formats are read here.
     if (!pInfo && isValueHiddenByConditionalFormat(aSource))
         return;
+
+    // Emit a formula cell's image result unless Show Formula is active. Cells outside the
+    // collected range have no pInfo and must call GetGraphic() to recalculate if dirty.
+    const Graphic* pGraphic
+        = !maSettings.mbShowFormulas && aSource.maCell.getType() == CELLTYPE_FORMULA
+              ? (pInfo ? aSource.maCell.getFormula()->GetRawGraphic()
+                       : aSource.maCell.getFormula()->GetGraphic())
+              : nullptr;
+    if (pGraphic)
+    {
+        // Skip single-column cells outside the column range because images never overflow.
+        if (aSource.mnMergeColumns == 1 && (nColumn < mnStartColumn || nColumn > mnEndColumn))
+            return;
+        const basegfx::B2DRange aCell = mrGeometry.getRange(
+            nColumn, nRow, nColumn + aSource.mnMergeColumns - 1, nRow + aSource.mnMergeRows - 1);
+        // Reserve one pixel at the far right and bottom edges for the grid lines.
+        // Right-to-left blocks are mirrored by the client.
+        const double fRoomWidth = aCell.getWidth() - maSettings.mfPixelSize;
+        const double fRoomHeight = aCell.getHeight() - maSettings.mfPixelSize;
+        if (fRoomWidth <= 0.0 || fRoomHeight <= 0.0)
+            return;
+        const basegfx::B2DSize aSize
+            = fitToAspect(fRoomWidth, fRoomHeight, pGraphic->GetPrefSize());
+        rowLayers(nRow).maExtras.push_back(new primitive2d::GraphicPrimitive2D(
+            basegfx::utils::createScaleTranslateB2DHomMatrix(
+                aSize.getWidth(), aSize.getHeight(),
+                aCell.getMinX() + (fRoomWidth - aSize.getWidth()) / 2,
+                aCell.getMinY() + (fRoomHeight - aSize.getHeight()) / 2),
+            GraphicObject(*pGraphic)));
+        return;
+    }
 
     if (!addSimpleText(aSource))
         addEditText(aSource);

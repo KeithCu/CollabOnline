@@ -209,13 +209,14 @@ struct PrimitiveTileSteps
 {
     bool mbBackground = false;
     bool mbBorders = false;
+    // Extras layer: sparklines and formula cell image results.
     bool mbSparklines = false;
     bool mbText = false;
 
     bool any() const { return mbBackground || mbBorders || mbSparklines || mbText; }
 };
 
-/// SC_PRIMITIVE_TILES lists the steps, comma separated: background, borders, sparklines, text, all.
+/// SC_PRIMITIVE_TILES steps: background, borders, sparklines (and cell images), text, all.
 /// The variable is read for each tile, so a change of it applies to the next tile painted.
 PrimitiveTileSteps primitiveTileSteps()
 {
@@ -1089,10 +1090,16 @@ void ScGridWindow::DrawContent(OutputDevice &rDevice, ScTableInfo& rTableInfo, S
         aOutputData.DrawFrame(*pContentDev);
     }
 
+    // Window and tiles draw cell images over sparklines and under marks and text.
+    // Print, DrawToDev, ScDataTableView, and vector content draw them over text.
+    // This only differs when rotated neighbor text crosses an image cell.
     if (aPrimitiveSteps.mbSparklines)
         drawPrimitives(aPrimitiveLayers.maExtras, 0.0, 0.0);
     else
+    {
         aOutputData.DrawSparklines(*pContentDev);
+        aOutputData.DrawCellImages(*pContentDev);
+    }
 
     if ( rOpts.GetOption(sc::ViewOption::FORMULAS_MARKS) )
         aOutputData.DrawFormulaMarks(*pContentDev);
