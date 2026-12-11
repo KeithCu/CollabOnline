@@ -3375,7 +3375,8 @@ bool ScColumn::HasStringData( SCROW nRow ) const
         case sc::element_type_formula:
         {
             const ScFormulaCell* p = sc::formula_block::at(*aPos.first->data, aPos.second);
-            return !const_cast<ScFormulaCell*>(p)->IsValue();
+            ScFormulaCell& rCell = const_cast<ScFormulaCell&>(*p);
+            return !rCell.IsValue() && rCell.GetCellResultType() != svImage;
         }
         default:
             ;

@@ -630,6 +630,11 @@ cpo::uno::Any ScFunctionAccess::callFunction( const OUString& aName,
                 // numeric value
                 aRet <<= pFormula->GetValue();
             }
+            else if ( pFormula->GetCellResultType() == formula::svImage )
+            {
+                // image result: IllegalArgumentException, as for #VALUE!
+                bArgErr = true;
+            }
             else
             {
                 // string result

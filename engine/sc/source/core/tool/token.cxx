@@ -54,6 +54,7 @@
 #include <utility>
 #include <o3tl/safeint.hxx>
 #include <o3tl/sorted_vector.hxx>
+#include <vcl/graph.hxx>
 
 using namespace formula;
 using namespace com::sun::star;
@@ -887,6 +888,20 @@ bool ScEmptyCellToken::operator==( const FormulaToken& r ) const
         bDisplayedAsString == static_cast< const ScEmptyCellToken & >(r).IsDisplayedAsString();
 }
 
+ScImageToken::ScImageToken(Graphic aGraphic)
+    : FormulaToken(formula::svImage)
+    , mpGraphic(std::make_shared<const Graphic>(std::move(aGraphic)))
+{
+}
+
+bool ScImageToken::operator==(const FormulaToken& r) const
+{
+    // Compare by shared Graphic identity, not with Graphic::operator==, which computes and
+    // caches a checksum.
+    return FormulaToken::operator==(r)
+           && mpGraphic == static_cast<const ScImageToken&>(r).mpGraphic;
+}
+
 ScMatrixCellResultToken::ScMatrixCellResultToken( ScConstMatrixRef pMat, const formula::FormulaToken* pUL ) :
     FormulaToken(formula::svMatrixCell), xMatrix(std::move(pMat)), xUpperLeft(pUL) {}
 
@@ -990,6 +1005,7 @@ void ScMatrixFormulaCellToken::SetUpperLeftDouble( double f )
             static_cast<FormulaDoubleToken*>(const_cast<FormulaToken*>(xUpperLeft.get()))->SetDouble(f);
             break;
         case svString:
+        case svImage:
             xUpperLeft = new FormulaDoubleToken( f);
             break;
         case svUnknown:
@@ -1527,6 +1543,7 @@ void ScTokenArray::CheckToken( const FormulaToken& r )
                 meVectorState = FormulaVectorCheckReference;
             break;
             case svCallable:
+            case svImage:
             case svError:
             case svEmptyCell:
             case svExternal:

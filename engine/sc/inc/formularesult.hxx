@@ -26,6 +26,7 @@
 #include <formula/token.hxx>
 #include <formula/types.hxx>
 
+class Graphic;
 class ScMatrixFormulaCellToken;
 
 namespace sc {
@@ -172,9 +173,10 @@ public:
     /** Set direct double. Shouldn't be used externally except in
         ScFormulaCell for rounded CalcAsShown or SetErrCode() or
         SetResultDouble(), see there for condition. If
-        ScMatrixFormulaCellToken the token isn't replaced but upper
-        left result is modified instead, but only if it was of type
-        formula::svDouble before or not set at all.
+        ScMatrixFormulaCellToken the token isn't replaced but the upper
+        left result is modified instead: a formula::svDouble upper left is
+        set in place, a formula::svString or formula::svImage one is
+        replaced by a double token, and a missing one is created.
      */
     void SetDouble( double f );
 
@@ -188,6 +190,10 @@ public:
 
     /** Return callable if type formula::svCallable, else nullptr. */
     formula::FormulaCallableRef GetCallable() const;
+
+    /** Return the image if type formula::svImage, including upper left if
+        formula::svMatrixCell, else nullptr. */
+    const Graphic* GetGraphic() const;
 
     /** Return matrix if type formula::svMatrixCell and ScMatrix present, else NULL. */
     ScConstMatrixRef GetMatrix() const;

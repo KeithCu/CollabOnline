@@ -3999,6 +3999,8 @@ FormulaError ScDocument::GetStringForFormula( const ScAddress& rPos, OUString& r
                                     ScGlobal::eLnge);
                 aStr = pFormatter->GetInputLineString(fVal, nIndex);
             }
+            else if (nErr == FormulaError::NONE && pFCell->GetCellResultType() == formula::svImage)
+                nErr = FormulaError::NoValue;
             else
                 aStr = pFCell->GetString().getString();
         }

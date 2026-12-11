@@ -1528,6 +1528,8 @@ static FormulaToken* convertToToken( ScDocument& rHostDoc, const ScDocument& rSr
                 double fVal = pFCell->GetValue();
                 return new formula::FormulaDoubleToken(fVal);
             }
+            else if (pFCell->GetCellResultType() == svImage)
+                return new FormulaErrorToken(FormulaError::NoValue);
             else
             {
                 svl::SharedString aSS = rHostDoc.GetSharedStringPool().intern( pFCell->GetString().getString());

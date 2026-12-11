@@ -12,6 +12,7 @@
 #include <array>
 #include <memory>
 #include <vector>
+#include <formula/types.hxx>
 #include <i18nlangtag/mslangid.hxx>
 #include <svl/numformat.hxx>
 #include "types.hxx"
@@ -43,6 +44,10 @@ struct ScInterpreterContext
     size_t mnTokenCachePos;
     std::vector<formula::FormulaTypedDoubleToken*> maTokens;
     std::vector<DelayedSetNumberFormat> maDelayedSetNumberFormat;
+    // Replaced image tokens deferred from calculation threads to release on the main thread,
+    // since destroying a Graphic can touch the non-thread-safe VCL scheduler.
+    // This follows the same approach as maDelayedSetNumberFormat.
+    std::vector<formula::FormulaConstTokenRef> maDelayedReleaseImages;
     std::unique_ptr<ScLookupCacheMap> mxScLookupCache; // cache for lookups like VLOOKUP and MATCH
     // Allocation cache for "aConditions" array in ScInterpreter::IterateParameterIfs()
     // This is populated/used only when formula-group threading is enabled.

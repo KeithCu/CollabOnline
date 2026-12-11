@@ -43,8 +43,10 @@ static bool lcl_HasErrors( ScDocument& rDoc, const ScRange& rRange )
         if (aIter.getType() != CELLTYPE_FORMULA)
             continue;
 
+        // Treat an image cell like an error.
         ScFormulaCell* pCell = aIter.getFormulaCell();
-        if (pCell->GetErrCode() != FormulaError::NONE)
+        if (pCell->GetErrCode() != FormulaError::NONE
+            || pCell->GetCellResultType() == formula::svImage)
             return true;
     }
     return false;   // no error found
@@ -269,6 +271,12 @@ bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, ScDocument& rDoc, c
             if (aCell.getType() == CELLTYPE_FORMULA && aCell.getFormula()->GetErrCode() != FormulaError::NONE)
             {
                 // if NV is allowed, leave empty for errors
+                bHasErrors = true;
+            }
+            else if (aCell.getType() == CELLTYPE_FORMULA
+                     && aCell.getFormula()->GetCellResultType() == formula::svImage)
+            {
+                // Leave image cells empty like errors.
                 bHasErrors = true;
             }
             else if (aCell.hasNumeric())

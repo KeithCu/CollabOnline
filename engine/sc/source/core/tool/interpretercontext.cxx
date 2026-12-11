@@ -110,6 +110,7 @@ void ScInterpreterContext::Cleanup()
     // Do not disturb mxScLookupCache.
     maConditions.clear();
     maDelayedSetNumberFormat.clear();
+    maDelayedReleaseImages.clear();
     ResetTokens();
 }
 

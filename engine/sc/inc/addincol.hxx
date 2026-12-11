@@ -41,6 +41,7 @@ namespace cpo::reflection { class XIdlMethod; }
 namespace com::sun::star::sheet { class XVolatileResult; }
 namespace cpo::uno { class XInterface; }
 
+class Graphic;
 class ScUnoAddInFuncData;
 class ScFuncDesc;
 class LanguageTag;
@@ -211,6 +212,7 @@ private:
     double                      fValue;
     OUString                    aString;
     ScMatrixRef                 xMatrix;
+    std::unique_ptr<Graphic>    mpGraphic;
     cpo::uno::Reference<css::sheet::XVolatileResult> xVarRes;
 
     void            ExecuteCallWithArgs(cpo::uno::Sequence<cpo::uno::Any>& rCallArgs);
@@ -236,9 +238,12 @@ public:
     bool                HasString() const       { return bHasString; }
     bool                HasMatrix() const       { return bool(xMatrix); }
     bool                HasVarRes() const       { return xVarRes.is(); }
+    bool                HasGraphic() const      { return bool(mpGraphic); }
     double              GetValue() const        { return fValue; }
     const OUString&     GetString() const       { return aString; }
     const ScMatrixRef&  GetMatrix() const       { return xMatrix;}
+    /// Move the image result out. HasGraphic() is false afterwards.
+    Graphic             TakeGraphic();
     const cpo::uno::Reference<css::sheet::XVolatileResult>&
                         GetVarRes() const       { return xVarRes; }
 };

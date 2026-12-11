@@ -106,6 +106,22 @@ public:
     ~FormulaGrammarSwitch();
 };
 
+/**
+ * Set the native formula separators for this scope, and restore the previous ones on
+ * destruction.
+ */
+class SCQAHELPER_DLLPUBLIC FormulaSeparatorsSwitch
+{
+    OUString maPreviousSeparator;
+    OUString maPreviousColumnSeparator;
+    OUString maPreviousRowSeparator;
+
+public:
+    FormulaSeparatorsSwitch(const OUString& rSeparator, const OUString& rColumnSeparator,
+                            const OUString& rRowSeparator);
+    ~FormulaSeparatorsSwitch();
+};
+
 class SCQAHELPER_DLLPUBLIC ScUcalcTestBase : public test::BootstrapFixture
 {
 public:

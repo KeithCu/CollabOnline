@@ -18,8 +18,18 @@
 #include <formulacell.hxx>
 #include <formulagroup.hxx>
 #include <scopetools.hxx>
+#include <token.hxx>
 
 #include <officecfg/Office/Calc.hxx>
+#include <tools/color.hxx>
+#include <vcl/bitmap.hxx>
+#include <vcl/graph.hxx>
+#include <vcl/BinaryDataContainer.hxx>
+#include <vcl/vectorgraphicdata.hxx>
+
+#include <atomic>
+#include <memory>
+#include <thread>
 
 using namespace css;
 
@@ -956,6 +966,103 @@ CPPUNIT_TEST_FIXTURE(ScParallelismTest, testFormulaGroupsInCyclesAndWithSelfRefe
             ASSERT_DOUBLES_EQUAL_MESSAGE(aMsg.getStr(), fExpected[nRow - 4][nCol - 1], m_pDoc->GetValue(nCol, nRow, 0));
         }
     }
+
+    m_pDoc->DeleteTab(0);
+}
+
+namespace
+{
+// Track which thread releases images created by makeLoggedImage.
+struct ImageReleaseLog
+{
+    const std::thread::id maMainThread = std::this_thread::get_id();
+    std::atomic<int> mnOnMainThread{ 0 };
+    std::atomic<int> mnOnOtherThread{ 0 };
+};
+
+// Create an image token that logs which thread drops the last reference to its graphic data.
+formula::FormulaConstTokenRef makeLoggedImage(const std::shared_ptr<ImageReleaseLog>& pLog)
+{
+    const std::shared_ptr<VectorGraphicData> pData(
+        new VectorGraphicData(BinaryDataContainer(), VectorGraphicDataType::Svg),
+        [pLog](VectorGraphicData* p) {
+            if (std::this_thread::get_id() == pLog->maMainThread)
+                ++pLog->mnOnMainThread;
+            else
+                ++pLog->mnOnOtherThread;
+            delete p;
+        });
+    return formula::FormulaConstTokenRef(new ScImageToken(Graphic(pData)));
+}
+}
+
+// Replacing image results in a threaded formula group should release the old images on the
+// main thread rather than on calculation worker threads.
+CPPUNIT_TEST_FIXTURE(ScParallelismTest, testImageResultReleasedOnMainThreadInThreadedGroup)
+{
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    m_pDoc->InsertTab(0, u"1"_ustr);
+    constexpr SCROW nNumRows = 200;
+    const auto pLog = std::make_shared<ImageReleaseLog>();
+
+    // Fill A1:A200 with distinct ungrouped formulas, evaluate them, and attach logged images.
+    for (SCROW nRow = 0; nRow < nNumRows; ++nRow)
+    {
+        const ScAddress aA(0, nRow, 0);
+        m_pDoc->SetFormula(aA, "=" + OUString::number(nRow + 1),
+                           formula::FormulaGrammar::GRAM_NATIVE_UI);
+        CPPUNIT_ASSERT_EQUAL(static_cast<double>(nRow + 1), m_pDoc->GetValue(aA));
+        ScFormulaCell* pA = m_pDoc->GetFormulaCell(aA);
+        CPPUNIT_ASSERT(pA);
+        pA->SetResultToken(makeLoggedImage(pLog).get());
+    }
+
+    // Point B1:B200 at A1:A200 as one formula group. Each B cell should share its A cell's image.
+    for (SCROW nRow = 0; nRow < nNumRows; ++nRow)
+        m_pDoc->SetFormula(ScAddress(1, nRow, 0), "=A" + OUString::number(nRow + 1),
+                           formula::FormulaGrammar::GRAM_NATIVE_UI);
+    ScFormulaCell* pB1 = m_pDoc->GetFormulaCell(ScAddress(1, 0, 0));
+    CPPUNIT_ASSERT(pB1);
+    CPPUNIT_ASSERT(pB1->GetCellGroup());
+    CPPUNIT_ASSERT_EQUAL(nNumRows, pB1->GetCellGroup()->mnLength);
+    for (SCROW nRow = 0; nRow < nNumRows; ++nRow)
+    {
+        const OString aMsg = "At row " + OString::number(nRow + 1);
+        ScFormulaCell* pA = m_pDoc->GetFormulaCell(ScAddress(0, nRow, 0));
+        ScFormulaCell* pB = m_pDoc->GetFormulaCell(ScAddress(1, nRow, 0));
+        CPPUNIT_ASSERT_MESSAGE(aMsg.getStr(), pB->GetCellResultType() == formula::svImage);
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg.getStr(), pA->GetRawResultToken().get(),
+                                     pB->GetRawResultToken().get());
+    }
+
+    // Replace every A cell with an unlogged image. Each logged image is still held by its B cell.
+    for (SCROW nRow = 0; nRow < nNumRows; ++nRow)
+    {
+        Bitmap aBitmap(Size(1, 1), vcl::PixelFormat::N24_BPP);
+        aBitmap.Erase(COL_LIGHTBLUE);
+        const formula::FormulaConstTokenRef xImage(new ScImageToken(Graphic(aBitmap)));
+        m_pDoc->GetFormulaCell(ScAddress(0, nRow, 0))->SetResultToken(xImage.get());
+    }
+    CPPUNIT_ASSERT_EQUAL(0, pLog->mnOnMainThread.load());
+    CPPUNIT_ASSERT_EQUAL(0, pLog->mnOnOtherThread.load());
+
+    // Recalculate the B group and read every cell. All logged images should release on the main
+    // thread.
+    m_pDoc->SetDirty(ScRange(1, 0, 0, 1, nNumRows - 1, 0), false);
+    for (SCROW nRow = 0; nRow < nNumRows; ++nRow)
+    {
+        const OString aMsg = "At row " + OString::number(nRow + 1);
+        ScFormulaCell* pA = m_pDoc->GetFormulaCell(ScAddress(0, nRow, 0));
+        ScFormulaCell* pB = m_pDoc->GetFormulaCell(ScAddress(1, nRow, 0));
+        CPPUNIT_ASSERT_MESSAGE(aMsg.getStr(), pB->GetCellResultType() == formula::svImage);
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(aMsg.getStr(), pA->GetRawResultToken().get(),
+                                     pB->GetRawResultToken().get());
+    }
+    // Verify that threaded group calculation remained enabled for the group.
+    CPPUNIT_ASSERT_EQUAL(static_cast<int>(sc::GroupCalcEnabled),
+                         static_cast<int>(pB1->GetCellGroup()->meCalcState));
+    CPPUNIT_ASSERT_EQUAL(0, pLog->mnOnOtherThread.load());
+    CPPUNIT_ASSERT_EQUAL(static_cast<int>(nNumRows), pLog->mnOnMainThread.load());
 
     m_pDoc->DeleteTab(0);
 }

@@ -29,6 +29,7 @@
 #include "calcmacros.hxx"
 #include "types.hxx"
 
+class Graphic;
 class ScJumpMatrix;
 class ScMatrix;
 struct ScSheetLimits;
@@ -295,6 +296,20 @@ public:
             bool                IsDisplayedAsString() const { return bDisplayedAsString; }
     virtual bool                operator==( const formula::FormulaToken& rToken ) const override;
     virtual FormulaToken*       Clone() const override { return new ScEmptyCellToken(*this); }
+};
+
+/** Image formula result from an add-in. Clones share mpGraphic to avoid duplicating animations.
+    Neither number nor text: value and text reads give NoValue, except Basic arguments, direct
+    SUMIFS-family ranges, and add-in cell-range arguments give IllegalParameter. */
+class SC_DLLPUBLIC ScImageToken final : public formula::FormulaToken
+{
+    std::shared_ptr<const Graphic> mpGraphic;
+
+public:
+    explicit ScImageToken(Graphic aGraphic);
+    const Graphic& GetGraphic() const { return *mpGraphic; }
+    virtual bool operator==(const formula::FormulaToken& rToken) const override;
+    virtual FormulaToken* Clone() const override { return new ScImageToken(*this); }
 };
 
 /**  Transports the result from the interpreter to the formula cell. */

@@ -343,9 +343,12 @@ public:
     bool            IsValueNoError() const;
     SC_DLLPUBLIC bool IsString();
     SC_DLLPUBLIC bool IsCallable();
+    SC_DLLPUBLIC formula::StackVar GetCellResultType();
     SC_DLLPUBLIC double GetValue();
     SC_DLLPUBLIC const svl::SharedString & GetString();
     SC_DLLPUBLIC formula::FormulaCallableRef GetCallable();
+    /// Get the image result, or nullptr if the result is not an image.
+    SC_DLLPUBLIC const Graphic* GetGraphic();
     SC_DLLPUBLIC formula::FormulaConstTokenRef GetResultToken();
     SC_DLLPUBLIC formula::FormulaTokenRef CloneResultToken();
 
@@ -363,6 +366,17 @@ public:
      * Get a callable value without potentially triggering re-calculation.
      */
     formula::FormulaCallableRef GetRawCallable() const;
+
+    /**
+     * Get the image result without potentially triggering re-calculation.
+     */
+    const Graphic* GetRawGraphic() const;
+
+    /**
+     * Get the image result token without potentially triggering re-calculation, or nullptr if
+     * the result is not an image.
+     */
+    formula::FormulaConstTokenRef GetRawImageToken() const;
     /**
      * Get a value without potentially triggering re-calculation. May return NULL if the
      * result is not a token.

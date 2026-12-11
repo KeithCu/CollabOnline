@@ -52,6 +52,7 @@ enum StackVar : sal_uInt8
     svString,
     svStringName,
     svCallable,
+    svImage,                            // Image formula result, see ScImageToken
     svDPFieldName,
     svSingleRef,
     svDoubleRef,
@@ -98,6 +99,7 @@ inline std::string StackVarEnumToString(StackVar const e)
         case svString:            return "String";
         case svStringName:        return "StringName";
         case svCallable:          return "Callable";
+        case svImage:             return "Image";
         case svDPFieldName:       return "DPFieldName";
         case svSingleRef:         return "SingleRef";
         case svDoubleRef:         return "DoubleRef";

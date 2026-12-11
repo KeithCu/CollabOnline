@@ -572,6 +572,30 @@ void ScInterpreter::IterateParameters( ScIterFunc eFunc, bool bTextAsZero )
                 }
             }
             break;
+            case svImage:
+            {
+                // Fail on images in sum, product, and average. Skip in COUNT and count in COUNTA.
+                Pop();
+                switch ( eFunc )
+                {
+                    case ifAVERAGE:
+                    case ifSUM:
+                    case ifSUMSQ:
+                    case ifPRODUCT:
+                    {
+                        while (nParamCount-- > 0)
+                            PopError();
+                        SetError( FormulaError::NoValue );
+                    }
+                    break;
+                    case ifCOUNT2:
+                        nCount++;
+                    break;
+                    default:
+                        ;
+                }
+            }
+            break;
             case svDouble    :
                 fVal = GetDouble();
                 nCount++;
@@ -707,6 +731,9 @@ void ScInterpreter::IterateParameters( ScIterFunc eFunc, bool bTextAsZero )
                         if ( eFunc == ifPRODUCT )
                             fRes = 0.0;
                     }
+                    else if (bTextAsZero && aCell.getType() == CELLTYPE_FORMULA
+                             && aCell.getFormula()->GetCellResultType() == svImage)
+                        SetError(FormulaError::NoValue);
                 }
             }
             break;
@@ -1055,8 +1082,8 @@ void ScInterpreter::ScPercentOf()
         return fSum.get();
     };
 
-    // Text given directly is converted to a number, and an empty argument counts as 0. An array
-    // is summed like SUM sums it.
+    // Convert direct text to a number, count empty as 0, reject a direct image as #VALUE!,
+    // and sum arrays like SUM.
     bool bTextIsNoNumber = false;
     auto sumArgument = [this, &sumRange, &bTextIsNoNumber]() -> double
     {

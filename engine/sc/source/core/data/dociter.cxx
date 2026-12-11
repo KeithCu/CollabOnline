@@ -233,6 +233,13 @@ bool ScValueIterator::GetThis(double& rValue, FormulaError& rErr)
                     bNumValid = false;
                     return true; // Found it!
                 }
+                else if (bTextAsZero && rCell.GetCellResultType() == formula::svImage)
+                {
+                    // Text counts as 0 here, while an image is #VALUE!.
+                    rErr = FormulaError::NoValue;
+                    bNumValid = false;
+                    return true;
+                }
                 else if (bTextAsZero)
                 {
                     rValue = 0.0;
@@ -386,6 +393,7 @@ bool ScDBQueryDataIterator::DataAccessInternal::getCurrent(Value& rValue)
     // prefetch the cell which saves us one fetch in the success case.
     SCCOLROW nFirstQueryField = mpParam->GetEntry(0).nField;
     ScRefCellValue aCell;
+    rValue.mbIsImage = false;
 
     while (true)
     {
@@ -453,6 +461,8 @@ bool ScDBQueryDataIterator::DataAccessInternal::getCurrent(Value& rValue)
                         rValue.mfValue = 0.0;
                         rValue.mnError = aCell.getFormula()->GetErrCode();
                         rValue.mbIsNumber = false;
+                        rValue.mbIsImage
+                            = aCell.getFormula()->GetCellResultType() == formula::svImage;
                         return true;
                     }
                 }
@@ -744,7 +754,7 @@ bool ScDBQueryDataIterator::DataAccessMatrix::isValidQuery(SCROW nRow, const ScM
 
 ScDBQueryDataIterator::Value::Value()
     : mfValue(std::numeric_limits<double>::quiet_NaN())
-    , mnError(FormulaError::NONE), mbIsNumber(true)
+    , mnError(FormulaError::NONE), mbIsNumber(true), mbIsImage(false)
 {
 }
 

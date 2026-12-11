@@ -100,6 +100,7 @@ public:
         double          mfValue;
         FormulaError    mnError;
         bool            mbIsNumber;
+        bool            mbIsImage;      ///< image result, maString is empty
 
         Value();
     };

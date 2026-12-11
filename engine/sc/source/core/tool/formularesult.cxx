@@ -587,6 +587,14 @@ formula::FormulaCallableRef ScFormulaResult::GetCallable() const
     return nullptr;
 }
 
+const Graphic* ScFormulaResult::GetGraphic() const
+{
+    if (GetCellResultType() != formula::svImage)
+        return nullptr;
+    // Borrow the graphic owned by this result, including a matrix upper-left token.
+    return &static_cast<const ScImageToken*>(GetCellResultToken().get())->GetGraphic();
+}
+
 ScConstMatrixRef ScFormulaResult::GetMatrix() const
 {
     if (GetType() == formula::svMatrixCell)

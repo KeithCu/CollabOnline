@@ -2324,12 +2324,17 @@ void ScFormulaCell::InterpretTail( ScInterpreterContext& rContext, ScInterpretTa
         if (eTailParam == SCITP_FROM_ITERATION && IsDirtyOrInTableOpDirty())
         {
             bool bIsValue = aResult.IsValue();  // the previous type
-            // Did it converge?
+            // Did it converge? An image converges only when both tokens share the same Graphic.
+            // Its empty string is not compared as text.
             if ((bIsValue && pInterpreter->GetResultType() == svDouble && fabs(
                             pInterpreter->GetNumResult() - aResult.GetDouble()) <=
                         rDocument.GetDocOptions().GetIterEps()) ||
-                    (!bIsValue && pInterpreter->GetResultType() == svString &&
-                     pInterpreter->GetStringResult() == aResult.GetString()))
+                    (!bIsValue && aResult.GetCellResultType() != svImage
+                     && pInterpreter->GetResultType() == svString &&
+                     pInterpreter->GetStringResult() == aResult.GetString()) ||
+                    (aResult.GetCellResultType() == svImage
+                     && pInterpreter->GetResultType() == svImage &&
+                     *aResult.GetCellResultToken() == *pInterpreter->GetResultToken()))
             {
                 // A convergence in the first iteration doesn't necessarily
                 // mean that it's done, it may be as not all related cells
@@ -2507,6 +2512,16 @@ void ScFormulaCell::InterpretTail( ScInterpreterContext& rContext, ScInterpretTa
             mbNeedsNumberFormat = false;
         }
 
+        // Defer releasing the old image token to the main thread (see maDelayedReleaseImages).
+        // Check the token type rather than GetCellResultType(), which an error masks.
+        // Matrix cells, whose token is the matrix cell token, never run on calculation threads.
+        if (rDocument.IsThreadedGroupCalcInProgress())
+        {
+            formula::FormulaConstTokenRef xOldResult = aResult.GetCellResultToken();
+            if (xOldResult && xOldResult->GetType() == formula::svImage)
+                rContext.maDelayedReleaseImages.push_back(std::move(xOldResult));
+        }
+
         // In case of changes just obtain the result, no temporary and
         // comparison needed anymore.
         if (bChanged)
@@ -2528,9 +2543,12 @@ void ScFormulaCell::InterpretTail( ScInterpreterContext& rContext, ScInterpretTa
                         eOld = svString;            // ScHybridCellToken has a valid GetString method
 
                     // #i106045# use approxEqual to compare with stored value
+                    // Compare images by shared Graphic identity (ScImageToken::operator==), not by
+                    // pixels.
                     bContentChanged = (eOld != eNew ||
                             (eNew == svDouble && !rtl::math::approxEqual( aResult.GetDouble(), aNewResult.GetDouble() )) ||
-                            (eNew == svString && aResult.GetString() != aNewResult.GetString()));
+                            (eNew == svString && aResult.GetString() != aNewResult.GetString()) ||
+                            (eNew == svImage && !(*aResult.GetCellResultToken() == *aNewResult.GetCellResultToken())));
                 }
             }
 
@@ -2542,7 +2560,8 @@ void ScFormulaCell::InterpretTail( ScInterpreterContext& rContext, ScInterpretTa
             StackVar eNew = aNewResult.GetCellResultType();
             bChanged = (eOld != eNew ||
                     (eNew == svDouble && aResult.GetDouble() != aNewResult.GetDouble()) ||
-                    (eNew == svString && aResult.GetString() != aNewResult.GetString()));
+                    (eNew == svString && aResult.GetString() != aNewResult.GetString()) ||
+                    (eNew == svImage && !(*aResult.GetCellResultToken() == *aNewResult.GetCellResultToken())));
 
             // #i102616# handle special cases of initial results after loading
             // (only if the sheet is still marked unchanged)
@@ -3271,6 +3290,12 @@ bool ScFormulaCell::IsCallable()
     return aResult.IsCallable();
 }
 
+formula::StackVar ScFormulaCell::GetCellResultType()
+{
+    MaybeInterpret();
+    return aResult.GetCellResultType();
+}
+
 double ScFormulaCell::GetValue()
 {
     MaybeInterpret();
@@ -3287,6 +3312,12 @@ formula::FormulaCallableRef ScFormulaCell::GetCallable()
 {
     MaybeInterpret();
     return GetRawCallable();
+}
+
+const Graphic* ScFormulaCell::GetGraphic()
+{
+    MaybeInterpret();
+    return GetRawGraphic();
 }
 
 formula::FormulaConstTokenRef ScFormulaCell::GetResultToken()
@@ -3323,6 +3354,23 @@ formula::FormulaCallableRef ScFormulaCell::GetRawCallable() const
     if ((pCode->GetCodeError() == FormulaError::NONE) &&
         aResult.GetResultError() == FormulaError::NONE)
         return aResult.GetCallable();
+
+    return nullptr;
+}
+
+const Graphic* ScFormulaCell::GetRawGraphic() const
+{
+    if ((pCode->GetCodeError() == FormulaError::NONE) &&
+        aResult.GetResultError() == FormulaError::NONE)
+        return aResult.GetGraphic();
+
+    return nullptr;
+}
+
+formula::FormulaConstTokenRef ScFormulaCell::GetRawImageToken() const
+{
+    if (pCode->GetCodeError() == FormulaError::NONE && aResult.GetCellResultType() == svImage)
+        return aResult.GetCellResultToken();
 
     return nullptr;
 }

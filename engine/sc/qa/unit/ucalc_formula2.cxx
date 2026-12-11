@@ -7940,34 +7940,6 @@ CPPUNIT_TEST_FIXTURE(TestFormula2, testDynamicArrayIsFormula)
     m_pDoc->DeleteTab(0);
 }
 
-namespace
-{
-// Sets the native formula separators while the object lives, and puts
-// the previous separators back when it is destroyed.
-class FormulaSeparatorsSwitch
-{
-    OUString maPreviousSeparator;
-    OUString maPreviousColumnSeparator;
-    OUString maPreviousRowSeparator;
-
-public:
-    FormulaSeparatorsSwitch(const OUString& rSeparator, const OUString& rColumnSeparator,
-                            const OUString& rRowSeparator)
-        : maPreviousSeparator(ScCompiler::GetNativeSymbol(ocSep))
-        , maPreviousColumnSeparator(ScCompiler::GetNativeSymbol(ocArrayColSep))
-        , maPreviousRowSeparator(ScCompiler::GetNativeSymbol(ocArrayRowSep))
-    {
-        ScCompiler::UpdateSeparatorsNative(rSeparator, rColumnSeparator, rRowSeparator);
-    }
-
-    ~FormulaSeparatorsSwitch()
-    {
-        ScCompiler::UpdateSeparatorsNative(maPreviousSeparator, maPreviousColumnSeparator,
-                                           maPreviousRowSeparator);
-    }
-};
-}
-
 CPPUNIT_TEST_FIXTURE(TestFormula2, testFuncARRAYTOTEXTBooleanLocale)
 {
     // A boolean lists as TRUE or FALSE in the current locale, so under a

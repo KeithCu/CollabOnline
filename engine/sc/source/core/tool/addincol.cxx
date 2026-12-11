@@ -21,6 +21,7 @@
 #include <cppuhelper/implbase1.hxx>
 #include <i18nlangtag/languagetag.hxx>
 #include <utility>
+#include <vcl/graph.hxx>
 #include <vcl/svapp.hxx>
 #include <vcl/settings.hxx>
 #include <svl/itemprop.hxx>
@@ -43,6 +44,7 @@
 #include <com/sun/star/beans/MethodConcept.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
 #include <com/sun/star/beans/PropertyValue.hpp>
+#include <com/sun/star/graphic/XGraphic.hpp>
 #include <com/sun/star/table/CellAddress.hpp>
 #include <com/sun/star/table/XCellRange.hpp>
 #include <com/sun/star/lang/Locale.hpp>
@@ -67,6 +69,7 @@
 #include <compiler.hxx>
 #include <document.hxx>
 #include <docoptio.hxx>
+#include <cassert>
 #include <memory>
 
 using namespace com::sun::star;
@@ -719,6 +722,7 @@ static bool lcl_ValidReturnType( const uno::Reference<reflection::XIdlClass>& xC
                 OUString sName = xClass->getName();
                 return (
                     IsTypeName( sName, cppu::UnoType<sheet::XVolatileResult>::get()) ||
+                    IsTypeName( sName, cppu::UnoType<graphic::XGraphic>::get()) ||
                     IsTypeName( sName, cppu::UnoType<cpo::uno::XInterface>::get()) );
             }
 
@@ -1663,10 +1667,19 @@ static sal_Int32 lcl_GetMaxColCount(const cpo::uno::Sequence< cpo::uno::Sequence
     return pRow->getLength();
 }
 
+Graphic ScUnoAddInCall::TakeGraphic()
+{
+    assert(mpGraphic);
+    Graphic aGraphic(std::move(*mpGraphic));
+    mpGraphic.reset();
+    return aGraphic;
+}
+
 void ScUnoAddInCall::SetResult( const cpo::uno::Any& rNewRes )
 {
     nErrCode = FormulaError::NONE;
     xVarRes = nullptr;
+    mpGraphic.reset();
 
     // Reflection* pRefl = rNewRes.getReflection();
 
@@ -1711,7 +1724,21 @@ void ScUnoAddInCall::SetResult( const cpo::uno::Any& rNewRes )
                     xVarRes.set( xInterface, uno::UNO_QUERY );
 
                 if (!xVarRes.is())
-                    nErrCode = FormulaError::NoValue;          // unknown interface
+                {
+                    // Accept a non-empty XGraphic as an image result. Only unographic::Graphic
+                    // carries content that Graphic can read. Other implementations yield IsNone().
+                    uno::Reference<graphic::XGraphic> xGraphic(xInterface, uno::UNO_QUERY);
+                    if (xGraphic.is())
+                    {
+                        mpGraphic = std::make_unique<Graphic>(xGraphic);
+                        if (mpGraphic->IsNone())
+                            mpGraphic.reset();
+                    }
+                    if (mpGraphic)
+                        bHasString = false;
+                    else
+                        nErrCode = FormulaError::NoValue;      // unknown interface, or no content
+                }
             }
             break;
 

@@ -186,7 +186,10 @@ void ScQueryCellIteratorBase< accessType, queryType >::PerformQuery()
 
         ScRefCellValue aCell = sc::toRefCell(maCurPos.first, maCurPos.second);
 
-        if (bAllStringIgnore && aCell.hasString())
+        // Skip leading image results like leading strings.
+        if (bAllStringIgnore && (aCell.hasString()
+                || (aCell.getType() == CELLTYPE_FORMULA
+                    && aCell.getFormula()->GetCellResultType() == formula::svImage)))
             !mbReverseSearch ? IncPos() : DecPos();
         else
         {
@@ -262,7 +265,9 @@ void ScQueryCellIteratorBase< accessType, queryType >::PerformQuery()
                 bool bStop;
                 if (bFirstStringIgnore)
                 {
-                    if (aCell.hasString())
+                    if (aCell.hasString()
+                        || (aCell.getType() == CELLTYPE_FORMULA
+                            && aCell.getFormula()->GetCellResultType() == formula::svImage))
                     {
                         !mbReverseSearch ? IncPos() : DecPos();
                         bStop = false;
@@ -603,7 +608,10 @@ bool ScQueryCellIteratorBase< accessType, queryType >::BinarySearch( SCCOLROW co
         aCellData = aIndexer.getColCell(nLastInRange, nRow);
 
     ScRefCellValue aCell = aCellData.first;
-    if (bForceStr || aCell.hasString())
+    // Compare image results as text, not as 0.
+    if (bForceStr || aCell.hasString()
+        || (aCell.getType() == CELLTYPE_FORMULA
+            && aCell.getFormula()->GetCellResultType() == formula::svImage))
     {
         sal_uInt32 nFormat = pCol->GetNumberFormat(mrContext, maParam.bByRow ? aCellData.second : nRow);
         aLastInRangeString = ScCellFormat::GetInputString(aCell, nFormat, &mrContext, rDoc);
@@ -639,7 +647,9 @@ bool ScQueryCellIteratorBase< accessType, queryType >::BinarySearch( SCCOLROW co
         else
             aCellData = aIndexer.getColCell(i, nRow);
         aCell = aCellData.first;
-        bool bStr = bForceStr || aCell.hasString();
+        bool bStr = bForceStr || aCell.hasString()
+                    || (aCell.getType() == CELLTYPE_FORMULA
+                        && aCell.getFormula()->GetCellResultType() == formula::svImage);
         nRes = 0;
 
         // compares are content<query:-1, content>query:1

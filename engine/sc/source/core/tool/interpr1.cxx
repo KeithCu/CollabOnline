@@ -1603,6 +1603,10 @@ void ScInterpreter::ScSingleValue()
         ScRefCellValue aCell(mrDoc, aAdr);
         if (aCell.hasString())
             PushString(aCell.getString(mrDoc));
+        else if (aCell.getType() == CELLTYPE_FORMULA
+                 && aCell.getFormula()->GetCellResultType() == svImage)
+            // Push the cell's shared image token without copying.
+            PushTokenRef(aCell.getFormula()->GetRawImageToken());
         else
             PushDouble(GetCellValue(aAdr, aCell));
         return;
@@ -2269,7 +2273,8 @@ bool ScInterpreter::IsString()
                         bRes = true;
                         break;
                     case CELLTYPE_FORMULA :
-                        bRes = (!aCell.getFormula()->IsValue() && !aCell.getFormula()->IsEmpty());
+                        bRes = (!aCell.getFormula()->IsValue() && !aCell.getFormula()->IsEmpty()
+                                && aCell.getFormula()->GetCellResultType() != svImage);
                         break;
                     default:
                         ; // nothing
@@ -2428,6 +2433,13 @@ void ScInterpreter::ScType()
                 nType = 64;
                 // we could return the type of one element if in JumpMatrix or
                 // ForceArray mode, but Xcl doesn't ...
+        break;
+        case svImage:
+            Pop();
+            // 128 is Excel's TYPE value for compound data, which includes images. See
+            // https://support.microsoft.com/en-us/office/type-function-45b4e688-4bc3-48b3-a105-ffa892995899
+            // and https://groups.oasis-open.org/discussion/fwd-re-light-ping-on-the-excel-team-response-to-regina
+            nType = 128;
         break;
         default:
             PopError();
@@ -2618,8 +2630,12 @@ void ScInterpreter::ScCell()
             sal_Unicode c;
             if (aCell.hasString())
                 c = 'l';
+            else if (aCell.hasNumeric()
+                     || (aCell.getType() == CELLTYPE_FORMULA
+                         && aCell.getFormula()->GetCellResultType() == svImage))
+                c = 'v';
             else
-                c = aCell.hasNumeric() ? 'v' : 'b';
+                c = 'b';
             PushString( OUString(c) );
         }
         else if( aInfoType == "WIDTH" )
@@ -3610,6 +3626,10 @@ void ScInterpreter::ScT()
         case svString :
             ;   // leave on stack
         break;
+        case svImage :
+            Pop();
+            PushError( FormulaError::NoValue);
+        break;
         default :
             PushError( FormulaError::UnknownOpCode);
     }
@@ -3649,6 +3669,12 @@ void ScInterpreter::ScValue()
             else if (aCell.hasNumeric())
             {
                 PushDouble( GetCellValue(aAdr, aCell) );
+                return;
+            }
+            else if (aCell.getType() == CELLTYPE_FORMULA
+                     && aCell.getFormula()->GetCellResultType() == svImage)
+            {
+                PushNoValue();
                 return;
             }
             else
@@ -4012,6 +4038,9 @@ void ScInterpreter::ScMin( bool bTextAsZero )
                     if ( nMin > 0.0 )
                         nMin = 0.0;
                 }
+                else if (bTextAsZero && aCell.getType() == CELLTYPE_FORMULA
+                         && aCell.getFormula()->GetCellResultType() == svImage)
+                    SetError(FormulaError::NoValue);
             }
             break;
             case svRefList :
@@ -4169,6 +4198,9 @@ void ScInterpreter::ScMax( bool bTextAsZero )
                     if ( nMax < 0.0 )
                         nMax = 0.0;
                 }
+                else if (bTextAsZero && aCell.getType() == CELLTYPE_FORMULA
+                         && aCell.getFormula()->GetCellResultType() == svImage)
+                    SetError(FormulaError::NoValue);
             }
             break;
             case svRefList :
@@ -4330,6 +4362,9 @@ void ScInterpreter::GetStVarParams( bool bTextAsZero, double(*VarResult)( double
                 {
                     values.push_back(0.0);
                 }
+                else if (bTextAsZero && aCell.getType() == CELLTYPE_FORMULA
+                         && aCell.getFormula()->GetCellResultType() == svImage)
+                    SetError(FormulaError::NoValue);
             }
             break;
             case svRefList :
@@ -9462,7 +9497,7 @@ void ScInterpreter::ScExpand()
     SCSIZE nsC = 0, nsR = 0;
     switch (GetStackType())
     {
-        // A number or a text is a 1 by 1 array.
+        // Treat a scalar as a 1x1 array.
         case svDouble:
         case svString:
         case svSingleRef:
@@ -10448,6 +10483,8 @@ FormulaError ScInterpreter::AppendTextOfCell(OUStringBuffer& rResult, const ScAd
         return FormulaError::NONE;
     if (aCell.hasError())
         return aCell.getFormula()->GetErrCode();
+    if (aCell.getType() == CELLTYPE_FORMULA && aCell.getFormula()->GetCellResultType() == svImage)
+        return FormulaError::NoValue;
     if (aCell.hasNumeric())
     {
         // A formula result carries its own format type, a value cell is formatted by its cell
@@ -11161,6 +11198,12 @@ bool ScInterpreter::SetSbxVariable( SbxVariable* pVar, const ScAddress& rPos )
                     }
                     else if (aCell.getFormula()->IsCallable()) // TODO
                     {
+                        SetError( FormulaError::IllegalParameter );
+                        bOk = false;
+                    }
+                    else if (aCell.getFormula()->GetCellResultType() == svImage)
+                    {
+                        // Reject image results as Basic arguments.
                         SetError( FormulaError::IllegalParameter );
                         bOk = false;
                     }

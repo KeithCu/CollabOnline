@@ -2443,6 +2443,9 @@ formula::FormulaTokenRef ScColumn::ResolveStaticReference( SCROW nRow )
             if (p->IsValue())
                 return formula::FormulaTokenRef(new formula::FormulaDoubleToken(p->GetValue()));
 
+            if (p->GetCellResultType() == formula::svImage)
+                return formula::FormulaTokenRef();
+
             return formula::FormulaTokenRef(new formula::FormulaStringToken(p->GetString()));
         }
         case sc::element_type_string:
@@ -2489,6 +2492,8 @@ public:
         ScFormulaCell& rCell = const_cast<ScFormulaCell&>(*p);
         if (rCell.IsValue())
             mrMat.PutDouble(rCell.GetValue(), mnMatCol, nRow - mnTopRow);
+        else if (rCell.GetCellResultType() == formula::svImage)
+            mrMat.PutError(FormulaError::NoValue, mnMatCol, nRow - mnTopRow);
         else
             mrMat.PutString(rCell.GetString(), mnMatCol, nRow - mnTopRow);
     }
@@ -2659,7 +2664,13 @@ public:
 
                     FormulaError nErr;
                     double fVal;
-                    if (rCell.GetErrorOrValue(nErr, fVal))
+                    bool bNumber = rCell.GetErrorOrValue(nErr, fVal);
+                    if (!bNumber && rCell.GetCellResultType() == formula::svImage)
+                    {
+                        nErr = FormulaError::NoValue;
+                        bNumber = true;
+                    }
+                    if (bNumber)
                     {
                         if (nErr != FormulaError::NONE)
                             fVal = CreateDoubleError(nErr);

@@ -37,6 +37,7 @@
 #include <svl/zforlist.hxx>
 #include <svl/sharedstringpool.hxx>
 #include <unotools/charclass.hxx>
+#include <vcl/graph.hxx>
 #include <stdlib.h>
 #include <string.h>
 
@@ -205,6 +206,10 @@ double ScInterpreter::GetCellValueOrZero( const ScAddress& rPos, const ScRefCell
                     mrDoc.GetNumberFormatInfo( mrContext, nCurFmtType, nCurFmtIndex,
                         rPos );
                 }
+                else if (pFCell->GetCellResultType() == svImage)
+                {
+                    SetError( FormulaError::NoValue);
+                }
                 else
                 {
                     fValue = ConvertStringToValue(pFCell->GetString().getString());
@@ -275,6 +280,11 @@ void ScInterpreter::GetCellString( svl::SharedString& rStr, const ScRefCellValue
             if (pFCell->IsValue())
             {
                 rStr = GetStringFromDouble( pFCell->GetValue() );
+            }
+            else if (nErr == FormulaError::NONE && pFCell->GetCellResultType() == svImage)
+            {
+                nErr = FormulaError::NoValue;
+                rStr = svl::SharedString::getEmptyString();
             }
             else
                 rStr = pFCell->GetString();
@@ -468,6 +478,10 @@ bool ScInterpreter::CreateStringArr(SCCOL nCol1, SCROW nRow1, SCTAB nTab1,
                             {
                                 nErr = aCell.getFormula()->GetErrCode();
                                 aStr = aCell.getFormula()->GetString().getString();
+                                // Report an image cell to the add-in as #VALUE!.
+                                if (nErr == FormulaError::NONE
+                                    && aCell.getFormula()->GetCellResultType() == svImage)
+                                    nErr = FormulaError::NoValue;
                             }
                             else
                                 bOk = false;
@@ -575,6 +589,9 @@ bool ScInterpreter::CreateCellArr(SCCOL nCol1, SCROW nRow1, SCTAB nTab1,
                             nErr = aCell.getFormula()->GetErrCode();
                             if (aCell.getFormula()->IsValue())
                                 nVal = aCell.getFormula()->GetValue();
+                            else if (nErr == FormulaError::NONE
+                                     && aCell.getFormula()->GetCellResultType() == svImage)
+                                nErr = FormulaError::NoValue;
                             else
                                 aStr = aCell.getFormula()->GetString().getString();
                             break;
@@ -796,6 +813,16 @@ void ScInterpreter::PushCellResultToken( bool bDisplayEmptyAsString,
             *pRetTypeExpr = nCurFmtType;
         if (pRetIndexExpr)
             *pRetIndexExpr = nCurFmtIndex;
+    }
+    else if (aCell.getType() == CELLTYPE_FORMULA
+             && aCell.getFormula()->GetCellResultType() == svImage)
+    {
+        // Push the cell's shared image token. Copying Graphic duplicates animations.
+        PushTokenRef( aCell.getFormula()->GetRawImageToken());
+        if (pRetTypeExpr)
+            *pRetTypeExpr = SvNumFormatType::UNDEFINED;
+        if (pRetIndexExpr)
+            *pRetIndexExpr = 0;
     }
     else
     {
@@ -1542,6 +1569,9 @@ void ScInterpreter::PopRefListPushMatrixOrRef()
                             xMat->PutEmpty( 0, i);
                         else if (aCell.hasString())
                             xMat->PutString( mrStrPool.intern( aCell.getString(mrDoc)), 0, i);
+                        else if (aCell.getType() == CELLTYPE_FORMULA
+                                 && aCell.getFormula()->GetCellResultType() == svImage)
+                            xMat->PutError( FormulaError::NoValue, 0, i);
                         else
                             xMat->PutDouble( aCell.getValue(), 0, i);
                     }
@@ -1602,6 +1632,7 @@ bool ScInterpreter::ConvertMatrixParameters()
                 case svString:
                 case svStringName:
                 case svCallable:
+                case svImage:
                 case svDPFieldName:
                 case svSingleRef:
                 case svExternalSingleRef:
@@ -2811,6 +2842,7 @@ formula::FormulaCallableRef ScInterpreter::GetCallable()
         case svDouble:
         case svString:
         case svStringName:
+        case svImage:
         {
             Pop();
             SetError( FormulaError::NotAFunction );
@@ -2901,14 +2933,16 @@ void ScInterpreter::ScDBGet()
         return;
     }
 
-    if (aValue.mbIsNumber)
+    if (aValue.mbIsImage)
+        PushNoValue();
+    else if (aValue.mbIsNumber)
         PushDouble(aValue.mfValue);
     else
         PushString(aValue.maString);
 }
 
-/** The error of an add-in range argument that holds an error cell. A Busy cell makes the call
-    Busy, as a single reference to that cell does, so the call waits for the range. */
+// Return the error for a failing add-in range argument: Busy if any cell is Busy,
+// otherwise IllegalParameter.
 static FormulaError getAddInRangeError(ScDocument& rDoc, const ScRange& rRange)
 {
     ScCellIterator aIter(rDoc, rRange);
@@ -3497,6 +3531,10 @@ void ScInterpreter::ScExternal()
             else if ( aCall.HasMatrix() )
             {
                 PushMatrix( aCall.GetMatrix() );
+            }
+            else if ( aCall.HasGraphic() )
+            {
+                PushTempToken( new ScImageToken( aCall.TakeGraphic() ) );
             }
             else if ( aCall.HasString() )
             {
@@ -4777,6 +4815,7 @@ StackVar ScInterpreter::Interpret()
                     }
                     break;
                     case svCallable:
+                    case svImage:
                     {
                         nRetTypeExpr = SvNumFormatType::UNDEFINED;
                         nRetIndexExpr = 0;

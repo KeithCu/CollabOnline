@@ -1035,9 +1035,12 @@ void XclExpFormulaCell::SaveXml( XclExpXmlStream& rStrm )
     const char* sType = nullptr;
     OUString    sValue;
     XclXmlUtils::GetFormulaTypeAndValue( mrScFmlaCell, sType, sValue );
-    // A pending (Busy) result is not a value yet. The cell has its formula and no cached result,
-    // so a reader calculates it.
-    const bool bResultPending = mrScFmlaCell.GetErrCode() == FormulaError::Busy;
+    // Omit the cached result for pending (Busy) and image results to force recalculation on load.
+    const FormulaError nScErrCode = mrScFmlaCell.GetErrCode();
+    const bool bNoCachedResult
+        = nScErrCode == FormulaError::Busy
+          || (nScErrCode == FormulaError::NONE
+              && mrScFmlaCell.GetCellResultType() == formula::svImage);
     sax_fastparser::FSHelperPtr& rWorksheet = rStrm.GetCurrentStream();
 
     // Mark dynamic array masters with cm="1" so it is recognised as a
@@ -1060,7 +1063,7 @@ void XclExpFormulaCell::SaveXml( XclExpXmlStream& rStrm )
     rWorksheet->startElement( XML_c,
             XML_r, XclXmlUtils::ToOString(rStrm.GetRoot().GetStringBuf(), GetXclPos()).getStr(),
             XML_s, lcl_GetStyleId(rStrm, *this),
-            XML_t, bResultPending ? nullptr : sType,
+            XML_t, bNoCachedResult ? nullptr : sType,
             XML_cm, bDynamicArrayMaster ? "1" : nullptr,
             XML_vm, sValueMetadata.isEmpty() ? nullptr : sValueMetadata.getStr()
             // OOXTODO: XML_ph
@@ -1220,7 +1223,7 @@ void XclExpFormulaCell::SaveXml( XclExpXmlStream& rStrm )
     if (bTagStarted)
         rWorksheet->endElement(XML_f);
 
-    if( !bResultPending && strcmp( sType, "inlineStr" ) == 0 )
+    if( !bNoCachedResult && strcmp( sType, "inlineStr" ) == 0 )
     {
         rWorksheet->startElement(XML_is);
         rWorksheet->startElement(XML_t);
@@ -1228,7 +1231,7 @@ void XclExpFormulaCell::SaveXml( XclExpXmlStream& rStrm )
         rWorksheet->endElement( XML_t );
         rWorksheet->endElement( XML_is );
     }
-    else if (!bResultPending)
+    else if (!bNoCachedResult)
     {
         rWorksheet->startElement(XML_v);
         rWorksheet->writeEscaped( sValue );
@@ -1249,8 +1252,13 @@ void XclExpFormulaCell::WriteContents( XclExpStream& rStrm )
     }
     else
     {
-        // result of the formula
-        switch( mrScFmlaCell.GetFormatType() )
+        // Route image results through the TEXT case, where an empty GetString() writes
+        // EXC_FORMULA_RES_EMPTY in BIFF8.
+        const SvNumFormatType eResultType
+            = mrScFmlaCell.GetCellResultType() == formula::svImage
+                  ? SvNumFormatType::TEXT
+                  : mrScFmlaCell.GetFormatType();
+        switch( eResultType )
         {
             case SvNumFormatType::NUMBER:
                 {

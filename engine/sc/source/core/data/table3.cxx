@@ -2526,9 +2526,17 @@ void ScTable::TopTenQuery( ScQueryParam& rParam )
                     // Don't count note or blank cells, they are sorted to the end
                     while (nValidCount > 0 && ppInfo[nValidCount - 1].maCell.isEmpty())
                         nValidCount--;
-                    // Don't count Strings, they are between Value and blank
-                    while (nValidCount > 0 && ppInfo[nValidCount - 1].maCell.hasString())
+                    // Don't count Strings or image results. Both sort between Value and blank,
+                    // with images sorting as empty strings.
+                    while (nValidCount > 0)
+                    {
+                        const ScRefCellValue& rCell = ppInfo[nValidCount - 1].maCell;
+                        if (!(rCell.hasString()
+                              || (rCell.getType() == CELLTYPE_FORMULA
+                                  && rCell.getFormula()->GetCellResultType() == formula::svImage)))
+                            break;
                         nValidCount--;
+                    }
                     if (nValidCount > 0)
                     {
                         if (rItem.meType == ScQueryEntry::ByString)

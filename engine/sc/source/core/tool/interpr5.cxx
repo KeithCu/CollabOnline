@@ -463,6 +463,11 @@ ScMatrixRef ScInterpreter::CreateMatrixFromDoubleRef( const FormulaToken* pToken
             {
                 pMat->PutString( mrStrPool.intern( aCell.getString(mrDoc)), nMatCol, nMatRow);
             }
+            else if (aCell.getType() == CELLTYPE_FORMULA
+                     && aCell.getFormula()->GetCellResultType() == svImage)
+            {
+                pMat->PutError( FormulaError::NoValue, nMatCol, nMatRow);
+            }
             else
             {
                 assert(!"aCell.what?");
@@ -508,6 +513,9 @@ ScMatrixRef ScInterpreter::GetMatrix()
                     pMat->PutEmpty(0, 0);
                 else if (aCell.hasNumeric())
                     pMat->PutDouble(GetCellValue(aAdr, aCell), 0);
+                else if (aCell.getType() == CELLTYPE_FORMULA
+                         && aCell.getFormula()->GetCellResultType() == svImage)
+                    pMat->PutError(FormulaError::NoValue, 0, 0);
                 else
                 {
                     svl::SharedString aStr;
@@ -4048,6 +4056,11 @@ void ScInterpreter::ScMatRef()
         FormulaError nErr = aCell.getFormula()->GetErrCode();
         if (nErr != FormulaError::NONE)
             PushError( nErr );
+        else if (aCell.getFormula()->GetCellResultType() == svImage)
+        {
+            // Share the origin's image token without copying.
+            PushTokenRef(aCell.getFormula()->GetRawImageToken());
+        }
         else if (aCell.getFormula()->IsValue())
             PushDouble(aCell.getFormula()->GetValue());
         else

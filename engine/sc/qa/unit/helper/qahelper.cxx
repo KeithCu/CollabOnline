@@ -72,6 +72,22 @@ FormulaGrammarSwitch::~FormulaGrammarSwitch()
     mpDoc->SetGrammar(meOldGrammar);
 }
 
+FormulaSeparatorsSwitch::FormulaSeparatorsSwitch(const OUString& rSeparator,
+                                                 const OUString& rColumnSeparator,
+                                                 const OUString& rRowSeparator)
+    : maPreviousSeparator(ScCompiler::GetNativeSymbol(ocSep))
+    , maPreviousColumnSeparator(ScCompiler::GetNativeSymbol(ocArrayColSep))
+    , maPreviousRowSeparator(ScCompiler::GetNativeSymbol(ocArrayRowSep))
+{
+    ScCompiler::UpdateSeparatorsNative(rSeparator, rColumnSeparator, rRowSeparator);
+}
+
+FormulaSeparatorsSwitch::~FormulaSeparatorsSwitch()
+{
+    ScCompiler::UpdateSeparatorsNative(maPreviousSeparator, maPreviousColumnSeparator,
+                                       maPreviousRowSeparator);
+}
+
 // calc data structure pretty printer
 std::ostream& operator<<(std::ostream& rStrm, const ScAddress& rAddr)
 {

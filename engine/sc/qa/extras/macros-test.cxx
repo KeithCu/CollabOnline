@@ -25,6 +25,8 @@
 #include <svx/svdpage.hxx>
 #include <comphelper/processfactory.hxx>
 #include <comphelper/propertyvalue.hxx>
+#include <vcl/bitmap.hxx>
+#include <vcl/graph.hxx>
 #include <vcl/scheduler.hxx>
 #include <vcl/svapp.hxx>
 
@@ -33,6 +35,7 @@
 #include <formulacell.hxx>
 #include <tabvwsh.hxx>
 #include <scitems.hxx>
+#include <token.hxx>
 
 #include <algorithm>
 #include <chrono>
@@ -522,6 +525,31 @@ CPPUNIT_TEST_FIXTURE(ScMacrosTest, testTdf43003)
     CPPUNIT_ASSERT_EQUAL(4.0, pDoc->GetValue(ScAddress(2, 0, 0)));
 }
 
+
+// Passing an image result cell as a Basic macro argument should fail with Err:504.
+CPPUNIT_TEST_FIXTURE(ScMacrosTest, testImageResultAsMacroArgument)
+{
+    // B1 holds =INCDINC(A1), which calls a Basic function in the document.
+    createScDoc("tdf43003.ods");
+    ScDocument* pDoc = getScDoc();
+
+    // Give A1 an image result.
+    const ScAddress aA1(0, 0, 0);
+    pDoc->SetString(aA1, u"=1"_ustr);
+    CPPUNIT_ASSERT_EQUAL(1.0, pDoc->GetValue(aA1));
+    ScFormulaCell* pA1 = pDoc->GetFormulaCell(aA1);
+    CPPUNIT_ASSERT(pA1);
+    const formula::FormulaConstTokenRef xImage(
+        new ScImageToken(Graphic(Bitmap(Size(1, 1), vcl::PixelFormat::N24_BPP))));
+    pA1->SetResultToken(xImage.get());
+
+    // Recalculate B1.
+    const ScAddress aB1(1, 0, 0);
+    ScFormulaCell* pB1 = pDoc->GetFormulaCell(aB1);
+    CPPUNIT_ASSERT(pB1);
+    pB1->SetDirty();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalParameter, pB1->GetErrCode());
+}
 
 CPPUNIT_TEST_FIXTURE(ScMacrosTest, testTdf75263)
 {

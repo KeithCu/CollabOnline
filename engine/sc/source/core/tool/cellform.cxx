@@ -112,6 +112,11 @@ OUString ScCellFormat::GetString( const ScRefCellValue& rCell, sal_uInt32 nForma
                         // U+03BB GREEK SMALL LETTER LAMBDA.
                         return u"\u03BB"_ustr;
                     }
+                    else if ( pFCell->GetCellResultType() == formula::svImage )
+                    {
+                        // Leave cell text empty for an image result.
+                        return OUString();
+                    }
                     else
                     {
                         OUString str;

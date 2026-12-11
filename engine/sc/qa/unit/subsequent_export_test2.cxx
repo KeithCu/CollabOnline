@@ -20,6 +20,7 @@
 #include <dpobject.hxx>
 #include <clipparam.hxx>
 #include <formulacell.hxx>
+#include <token.hxx>
 #include <dbdata.hxx>
 #include <queryentry.hxx>
 #include <queryparam.hxx>
@@ -38,9 +39,15 @@
 #include <svl/zformat.hxx>
 #include <svx/svdograf.hxx>
 #include <svx/svdpage.hxx>
+#include <sot/storage.hxx>
+#include <tools/stream.hxx>
 #include <tools/XPath.hxx>
+#include <vcl/bitmap.hxx>
+#include <vcl/graph.hxx>
 
 #include <com/sun/star/sheet/XHeaderFooterContent.hpp>
+
+#include <array>
 
 using namespace ::com::sun::star;
 using namespace ::cpo;
@@ -2057,6 +2064,126 @@ CPPUNIT_TEST_FIXTURE(ScExportTest2, testBusyFormulaXLSX)
     // Control: A2's finished error keeps its cached value.
     assertXPath(pSheet, "/x:worksheet/x:sheetData/x:row[2]/x:c", "t", u"e");
     assertXPathContent(pSheet, "/x:worksheet/x:sheetData/x:row[2]/x:c/x:v", u"#N/A");
+}
+
+// ODS export should omit the cached result for an image cell and recalculate on reload.
+CPPUNIT_TEST_FIXTURE(ScExportTest2, testImageResultODS)
+{
+    createScDoc();
+    ScDocument* pDocument = getScDoc();
+
+    // Give A1 an image result.
+    const ScAddress aA1(0, 0, 0);
+    pDocument->SetString(aA1, u"=1+1"_ustr);
+    CPPUNIT_ASSERT_EQUAL(2.0, pDocument->GetValue(aA1));
+    ScFormulaCell* pA1 = pDocument->GetFormulaCell(aA1);
+    CPPUNIT_ASSERT(pA1);
+    const formula::FormulaConstTokenRef xImage(
+        new ScImageToken(Graphic(Bitmap(Size(1, 1), vcl::PixelFormat::N24_BPP))));
+    pA1->SetResultToken(xImage.get());
+    CPPUNIT_ASSERT(pA1->GetCellResultType() == formula::svImage);
+
+    saveAndReload(TestFilter::ODS);
+
+    xmlDocUniquePtr pContent = parseExport(u"content.xml"_ustr);
+    CPPUNIT_ASSERT(pContent);
+    const OString aCellPath = "//table:table[1]/table:table-row[1]/table:table-cell[1]"_ostr;
+    assertXPath(pContent, aCellPath, "formula", u"of:=1+1");
+    assertXPathNoAttribute(pContent, aCellPath, "value-type");
+
+    // Reloaded A1 should recalculate to 2.
+    pDocument = getScDoc();
+    CPPUNIT_ASSERT_EQUAL(2.0, pDocument->GetValue(aA1));
+}
+
+// XLSX export should omit the cached result for an image cell and recalculate on reload.
+CPPUNIT_TEST_FIXTURE(ScExportTest2, testImageResultXLSX)
+{
+    createScDoc();
+    ScDocument* pDocument = getScDoc();
+
+    // Give A1 an image result.
+    const ScAddress aA1(0, 0, 0);
+    pDocument->SetString(aA1, u"=1+1"_ustr);
+    CPPUNIT_ASSERT_EQUAL(2.0, pDocument->GetValue(aA1));
+    ScFormulaCell* pA1 = pDocument->GetFormulaCell(aA1);
+    CPPUNIT_ASSERT(pA1);
+    const formula::FormulaConstTokenRef xImage(
+        new ScImageToken(Graphic(Bitmap(Size(1, 1), vcl::PixelFormat::N24_BPP))));
+    pA1->SetResultToken(xImage.get());
+    CPPUNIT_ASSERT(pA1->GetCellResultType() == formula::svImage);
+
+    saveAndReload(TestFilter::XLSX);
+
+    xmlDocUniquePtr pSheet = parseExport(u"xl/worksheets/sheet1.xml"_ustr);
+    CPPUNIT_ASSERT(pSheet);
+    assertXPathContent(pSheet, "/x:worksheet/x:sheetData/x:row[1]/x:c/x:f", u"1+1");
+    assertXPathNoAttribute(pSheet, "/x:worksheet/x:sheetData/x:row[1]/x:c", "t");
+    assertXPath(pSheet, "/x:worksheet/x:sheetData/x:row[1]/x:c/x:v", 0);
+    assertXPath(pSheet, "/x:worksheet/x:sheetData/x:row[1]/x:c/x:is", 0);
+
+    // Reloaded A1 should recalculate to 2.
+    pDocument = getScDoc();
+    CPPUNIT_ASSERT_EQUAL(2.0, pDocument->GetValue(aA1));
+}
+
+// XLS export should write an empty cached result in the FORMULA record for an image cell.
+CPPUNIT_TEST_FIXTURE(ScExportTest2, testImageResultXLS)
+{
+    createScDoc();
+    ScDocument* pDocument = getScDoc();
+
+    // Give A1 an image result.
+    const ScAddress aA1(0, 0, 0);
+    pDocument->SetString(aA1, u"=1+1"_ustr);
+    CPPUNIT_ASSERT_EQUAL(2.0, pDocument->GetValue(aA1));
+    ScFormulaCell* pA1 = pDocument->GetFormulaCell(aA1);
+    CPPUNIT_ASSERT(pA1);
+    const formula::FormulaConstTokenRef xImage(
+        new ScImageToken(Graphic(Bitmap(Size(1, 1), vcl::PixelFormat::N24_BPP))));
+    pA1->SetResultToken(xImage.get());
+    CPPUNIT_ASSERT(pA1->GetCellResultType() == formula::svImage);
+
+    save(TestFilter::XLS);
+
+    // Inspect the BIFF8 FORMULA record (0x0006) directly, as XLS import recalculates all
+    // formulas. The body holds 16-bit row, col, and format, followed by 8 cached result bytes.
+    SvFileStream aFile(maTempFile.GetURL(), StreamMode::READ);
+    rtl::Reference<SotStorage> xStorage = new SotStorage(aFile);
+    rtl::Reference<SotStorageStream> xWorkbook
+        = xStorage->OpenSotStream(u"Workbook"_ustr, StreamMode::STD_READ);
+    CPPUNIT_ASSERT(xWorkbook.is());
+    std::array<sal_uInt8, 8> aResult{};
+    bool bFound = false;
+    while (!bFound && xWorkbook->remainingSize() >= 4)
+    {
+        sal_uInt16 nRecId = 0;
+        sal_uInt16 nRecSize = 0;
+        xWorkbook->ReadUInt16(nRecId).ReadUInt16(nRecSize);
+        if (nRecId != 0x0006)
+        {
+            const sal_uInt64 nNextRecord = xWorkbook->Tell() + nRecSize;
+            CPPUNIT_ASSERT_EQUAL(nNextRecord, xWorkbook->SeekRel(nRecSize));
+            continue;
+        }
+        sal_uInt16 nRow = 1;
+        sal_uInt16 nCol = 1;
+        xWorkbook->ReadUInt16(nRow).ReadUInt16(nCol);
+        // Skip the cell format.
+        const sal_uInt64 nResultPos = xWorkbook->Tell() + 2;
+        CPPUNIT_ASSERT_EQUAL(nResultPos, xWorkbook->SeekRel(2));
+        CPPUNIT_ASSERT_EQUAL(sal_uInt16(0), nRow);
+        CPPUNIT_ASSERT_EQUAL(sal_uInt16(0), nCol);
+        CPPUNIT_ASSERT_EQUAL(aResult.size(), xWorkbook->ReadBytes(aResult.data(), aResult.size()));
+        bFound = true;
+    }
+    CPPUNIT_ASSERT(bFound);
+
+    // BIFF8 encodes an empty cached result as 03 00 00 00 00 00 FF FF.
+    const std::array<sal_uInt8, 8> aEmpty{ 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF };
+    for (size_t i = 0; i < aEmpty.size(); ++i)
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(OString("Result byte " + OString::number(i)).getStr(),
+                                     sal_Int32(aEmpty[i]), sal_Int32(aResult[i]));
 }
 
 CPPUNIT_TEST_FIXTURE(ScExportTest2, testErrorRichValuesRoundtripXLSX)
