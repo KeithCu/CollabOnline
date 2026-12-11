@@ -13,7 +13,7 @@ off, on desktop, mobile, or an Online built without `--enable-python-compute`) t
 |------|------|
 | `addin.*` | `com.sun.star.sheet.AddIn` — `org.collaboraoffice.sheet.addin.PythonComputeFunctions` (`getPy` / `getPython`) |
 | `volatile.*` | `XVolatileResult` and `XVolatileResultHardRecalc` holder |
-| `anyjson.*` | Calc `Any` ↔ dumb JSON via `tools::JsonWriter` (emit) and one `orcus::json_parser` pass for the reply; no NumPy |
+| `anyjson.*` | Calc `Any` ↔ dumb JSON via `tools::JsonWriter` (emit) and one `orcus::json_parser` pass for the reply; decodes the first image with `GraphicFilter` / `ReadDIB`; no NumPy |
 | `bridge.*` / `.h` | Pending map, param cache, outbox + C API (`pythoncompute_set_wakeup`, `pythoncompute_take_requests`, `pythoncompute_complete`) |
 
 ## Wire
@@ -30,8 +30,10 @@ off, on desktop, mobile, or an Online built without `--enable-python-compute`) t
 coolwsd POSTs each request as `multipart/form-data` with the parts `meta` (JSON: the request
 `id` and `timeout_ms`, from `timeout_secs`), `code` (the raw UTF-8 source) and, with a second
 argument, `data` (JSON). The reply is a JSON object with `status` and `result` or
-`error`. `max_payload_bytes` caps the request (the bytes of `code` and `data`) and the result.
-The compute service of WriterAgent 0.8.79 or later accepts this POST.
+`error`, and optionally `images[]`, whose entries hold `format` and `data_b64`; the AddIn ignores
+`format` and detects the format from the decoded bytes. `max_payload_bytes` caps the request (the
+bytes of `code` and `data`) and the result. The compute service of WriterAgent 0.8.79 or later
+accepts this POST and sends `images[]` with `data_b64`.
 
 The AddIn hands the kit the id, code and data JSON as separate byte ranges
 (`pythoncompute_request`). The kit sends one binary frame: the line
@@ -78,7 +80,7 @@ lapsed entries are pruned; live ones are never evicted. Calc's `ScAddInListener`
 alive until the document closes.
 
 **Limits:** one admin setting, `security.python_compute.max_payload_bytes` (default 16 MiB, also
-for 0 or less; passed in by the kit), scales them all. A request over it is `#VALUE!` at once
+for 0 or less; passed in by the kit), scales the budgets. A request over it is `#VALUE!` at once
 (transient, retried after 30 s). The two budgets below count each request as its code and data
 plus a fixed 1 KiB (`kRequestOverheadBytes`, for coolwsd's multipart framing), so many tiny
 requests are bounded too. Flow control, not failure: the kit is handed requests while
@@ -94,11 +96,14 @@ new request is `#N/A` (transient); the only pending request is never refused.
 |---------|------|
 | Timeout / transient wsd error | `#VALUE!` (retried after 30 s) |
 | Service `status=error` / bad or missing JSON result | `#VALUE!` |
+| ok, with images | the first image, as the cell's image result; `result` is ignored |
+| An image that does not decode within the bounds below, or whose bitmap the backend cannot allocate | `#VALUE!` |
+| An image whose text is over `kMaxImageBase64Bytes`, or whose base64 decode or a decoder step throws `std::bad_alloc` | `#VALUE!` (retried after 30 s) |
 | Feature off in the kit's coolwsd.xml | `FormulaError::Blocked`, shown as `#BLOCKED!`, nothing sent |
 | No Online kit (desktop) | `FormulaError::Blocked`, shown as `#BLOCKED!` |
 | Over the held-bytes backstop | `#N/A` (retried after 30 s) |
 | Interim pending | `FormulaError::Busy`, shown as `#BUSY!` |
-| Plot-not-supported / ok `null` | informational / empty string |
+| ok, `null` result, no images | empty string |
 
 **JSON:** Dumb scalar/array `Any` ↔ JSON only (no full JSON object-as-cell model); an object
 inside `result` is `#VALUE!`, and so is a reply whose `status` or `error` is not a string,
@@ -110,11 +115,43 @@ deeper than a list of lists, is `#VALUE!` and cached like a result. Bare JSON nu
 scalars; one-element lists are 1×1 matrices.
 Single-cell formulas currently keep only the matrix's top-left value; automatic spill is deferred.
 
+**Images:** the bytes of `images[]` come from the compute service, which runs the user's code. The
+first entry's `data_b64` is the result; the other entries are checked as JSON and dropped. An empty
+`images` array is no image, so `result` is used; a first entry without a `data_b64` string is
+`#VALUE!`. The `data_b64` text must be strict base64 of a PNG, JPEG or BMP, and is at most
+`kMaxImageBase64Bytes` (16 MiB) before the base64 decode; coolwsd's `max_payload_bytes` bounds it
+too. SVG and SVGZ are not accepted, since an SVG's embedded `data:` images decode in any format and
+size; TIFF is not accepted because its header does not bound its decode; GIF is not accepted because
+its decoder inflates LZW data after the image is complete (a GIF is refused from its signature,
+before the format detector walks its frames), and WebP because its decoder allocates Huffman tables
+per header field and parses its header again for each 4096 bytes vcl feeds it; the detector refuses
+a BMP over 24 bits per pixel, so a 32-bit RGBA BMP is `#VALUE!`; and it reads the 12-byte header of
+an OS/2 BMP as a 40-byte one, so an OS/2 1.x BMP is `#VALUE!`. Before anything decodes, the header's
+pixel size must be at least one pixel and at most `kMaxImagePixels`, 16,777,216 pixels in all (4096
+× 4096 as a square). A PNG is refused unless it is the signature and a 13-byte IHDR chunk, then only
+PLTE, tRNS, pHYs, tEXt and IDAT chunks: at most one PLTE (up to 768 bytes), tRNS (up to 256) and
+pHYs (up to 9) chunk each, and at most 16 tEXt chunks of up to 4096 bytes; then a 0-byte IEND chunk
+that ends the bytes, with at most `kMaxPngChunks` (16384) chunks in all; so an APNG, a PNG with an
+`msOG` chunk (an embedded GIF), with compressed text or a colour profile (`zTXt`, `iTXt`, `iCCP`),
+with bytes after IEND, or cut short, is refused. libpng inflates and drops image data after the last
+row, so only the byte bound bounds the IDAT inflate, at about 1000 times the bytes. libpng refuses a
+PNG wider or taller than 1,000,000 pixels though it fits the bound. The image then decodes with
+`GraphicFilter` in the format its header names, a BMP as its DIB alone with `ReadDIB`, so an
+animation trailer after it is not read. The decoded size is checked against the same bound after the
+decode, and an image over it, or an animation, is `#VALUE!` once decoded. A JPEG whose image data is
+truncated or corrupt, or a PNG whose image data is corrupt, may not be `#VALUE!`: the reader keeps
+what it decoded before the fault, and the rest of the image is filled. The decode runs on the main
+thread when the result is delivered, so a large valid image stalls the kit for the length of its
+decode. A progressive JPEG is bounded by vcl's limit of 100 scans (`LIMITSCANS`,
+`vcl/source/filter/jpeg/jpegc.cxx`). The decoded image goes to Calc as an `XGraphic` in the result
+`Any`, and the cell shows it as its image result. The add-in drops the image's `GfxLink` after the
+decode, so the result keeps only the decoded bitmap, not the file bytes.
+
 **JSON depth:** service JSON nested deeper than `kMaxJsonDepth` (64, counting the reply object) is rejected and cached as `#VALUE!`; inside `result`, arrays stop at two levels (a list of lists).
 
 ## Build notes
 
-`Library_pythoncompute.mk` links `tl` (JsonWriter), `vcl` (Application / Solar), and `comphelper` (hash, LOK check).
+`Library_pythoncompute.mk` links `tl` (JsonWriter), `vcl` (Application / Solar, `GraphicFilter`), and `comphelper` (hash, LOK check, base64).
 Online coolwsd keeps using `Poco::JSON` / `JsonUtil` on the broker side — do not pull Poco into
 this AddIn. The AddIn is on by default; omit it with `--disable-python-compute`.
 

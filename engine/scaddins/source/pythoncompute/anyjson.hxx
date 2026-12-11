@@ -20,6 +20,7 @@
 #include <formula/errorcodes.hxx>
 #include <rtl/ustring.hxx>
 #include <sal/types.h>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -39,14 +40,26 @@ enum class ResultKind
     Ok, ///< a result value
     ServiceError, ///< the user's code failed, or its reply cannot be parsed: deterministic,
                   ///< cached like Ok
-    TransientError, ///< coolwsd/transport error ("transient":true): retried later
+    ImageRefused, ///< the first image lacks a data_b64 string, fails decode or bounds, or
+                  ///< cannot allocate a bitmap: deterministic, cached like Ok
+    TransientError, ///< retried later: a coolwsd "transient":true error, an image over the
+                    ///< byte bound, std::bad_alloc thrown during decode, or a reply for no
+                    ///< pending request (dropped by the caller)
 };
 
-/** Parse service result JSON into an Any for ScUnoAddInCall::SetResult.
- *  When pId is non-null, store the top-level string "id" in *pId, or empty if absent or invalid.
- *  An id read before a parse error or exception is preserved. */
-SAL_DLLPUBLIC_EXPORT ResultKind jsonResultToAny(std::string_view jsonUtf8, cpo::uno::Any& rOut,
-                                          OUString& rError, OUString* pId = nullptr);
+/**
+ * Parse jsonUtf8 into rOut for ScUnoAddInCall::SetResult, decoding the first "images" entry
+ * to an XGraphic in place of "result".
+ *
+ * If pId is set, store the top-level "id" there, or empty if it is absent or invalid. An id
+ * read before a parse error or exception is kept.
+ *
+ * If rIsPending returns false for a reply that parses, set rOut to #N/A and return
+ * TransientError without converting or decoding.
+ */
+SAL_DLLPUBLIC_EXPORT ResultKind jsonResultToAny(
+    std::string_view jsonUtf8, cpo::uno::Any& rOut, OUString& rError, OUString* pId = nullptr,
+    const std::function<bool(const OUString&)>& rIsPending = nullptr);
 } // namespace co::pythoncompute
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

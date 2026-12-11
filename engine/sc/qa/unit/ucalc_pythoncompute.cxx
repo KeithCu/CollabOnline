@@ -13,12 +13,16 @@
 
 #include "helper/qahelper.hxx"
 
+#include <docfunc.hxx>
 #include <document.hxx>
 #include <formulacell.hxx>
+#include <markdata.hxx>
+#include <undomanager.hxx>
 
 #include <bridge.h>
 #include <formula/errorcodes.hxx>
 #include <tools/json_writer.hxx>
+#include <vcl/graph.hxx>
 #include <vcl/scheduler.hxx>
 #include <vcl/svapp.hxx>
 
@@ -589,6 +593,293 @@ CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeHardRecalcWhilePending)
     m_pDoc->CalcAll();
     CPPUNIT_ASSERT_EQUAL(2.0, m_pDoc->GetValue(aA1));
     CPPUNIT_ASSERT_EQUAL(size_t(0), takeAllRequests().size());
+
+    m_pDoc->DeleteTab(0);
+}
+
+namespace
+{
+// 10x1 and 1x2 PNG images with distinct dimensions.
+constexpr std::string_view kPngWideB64
+    = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAABCAIAAABol6gpAAAA"
+      "DUlEQVR42mNgaGDAgwBNnwUB+nIJ0wAAAABJRU5ErkJggg==";
+constexpr std::string_view kPngTallB64
+    = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAAEE"
+      "lEQVR4nGNgaGBgYGhgAAAECAEBg8CJQQAAAABJRU5ErkJggg==";
+
+// Answer the queued request with an ok reply carrying the base64 image aImage.
+void completeImage(std::string_view aImage)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", takeOneRequestId());
+    aWriter.put("status", "ok");
+    {
+        auto aImages = aWriter.startArray("images");
+        auto aEntry = aWriter.startStruct();
+        aWriter.put("format", "png");
+        aWriter.put("data_b64", aImage);
+    }
+    complete(aWriter.finishAndGetAsOString());
+}
+
+// Get the pixel size of the image at rPos, or an empty size if there is none.
+Size imageSizeAt(ScDocument& rDoc, const ScAddress& rPos)
+{
+    ScFormulaCell* pCell = rDoc.GetFormulaCell(rPos);
+    const Graphic* pGraphic = pCell ? pCell->GetGraphic() : nullptr;
+    return pGraphic ? pGraphic->GetSizePixel() : Size();
+}
+
+// Enter a =PY() formula at rPos and deliver the 1x2 image.
+void enterImageCell(ScDocument& rDoc, const ScAddress& rPos)
+{
+    rDoc.SetString(rPos, u"=PY(\"plot\")"_ustr);
+    rDoc.CalcAll();
+    completeImage(kPngTallB64);
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(rDoc, rPos));
+}
+}
+
+// Image results and caching
+// A =PY() cell should show #BUSY! while pending and then display the returned image
+// with empty cell text.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageResult)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    m_pDoc->SetString(aA1, u"=PY(\"plot\")"_ustr);
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetCellResultType() != formula::svImage);
+
+    // No recalculation: the reply itself should make A1 dirty.
+    completeImage(kPngTallB64);
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetCellResultType() == formula::svImage);
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aA1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetString(aA1).isEmpty());
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Recalculating an image cell should show #BUSY! without the old image until the new
+// image arrives.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageBusyWhileRecalculating)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    // Deliver the first image for B1 = 1.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aB1(1, 0, 0);
+    m_pDoc->SetValue(aB1, 1.0);
+    m_pDoc->SetString(aA1, u"=PY(\"plot\";B1)"_ustr);
+    m_pDoc->CalcAll();
+    completeImage(kPngTallB64);
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aA1));
+
+    // Changing B1 queues a new request and clears the old image while pending.
+    m_pDoc->SetValue(aB1, 2.0);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT_EQUAL(Size(), imageSizeAt(*m_pDoc, aA1));
+
+    // Deliver the replacement image.
+    completeImage(kPngWideB64);
+    CPPUNIT_ASSERT_EQUAL(Size(10, 1), imageSizeAt(*m_pDoc, aA1));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Reverting inputs to a cached image result should restore that image without a new
+// request and mark the cell changed for repaint.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageCacheHit)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    // Populate cached images for B1 = 1 and B1 = 2.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aB1(1, 0, 0);
+    m_pDoc->SetValue(aB1, 1.0);
+    m_pDoc->SetString(aA1, u"=PY(\"plot\";B1)"_ustr);
+    m_pDoc->CalcAll();
+    completeImage(kPngTallB64);
+    m_pDoc->SetValue(aB1, 2.0);
+    m_pDoc->CalcAll();
+    completeImage(kPngWideB64);
+    // Evaluate A1 to apply the 10x1 image before clearing the changed flag.
+    CPPUNIT_ASSERT_EQUAL(Size(10, 1), imageSizeAt(*m_pDoc, aA1));
+
+    // Clear the changed flag as a completed paint does.
+    ScFormulaCell* pA1 = m_pDoc->GetFormulaCell(aA1);
+    pA1->SetChanged(false);
+
+    // Returning B1 to 1 should restore the first image and mark A1 changed.
+    m_pDoc->SetValue(aB1, 1.0);
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aA1));
+    CPPUNIT_ASSERT(pA1->IsChanged());
+    CPPUNIT_ASSERT(m_pDoc->GetString(aA1).isEmpty());
+    std::string aLast;
+    CPPUNIT_ASSERT_EQUAL(0, takeRequests(aLast));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// An IF formula should show the =PY() image on the taken branch and show the other
+// branch's value without an image.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageInIfBranch)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aB1(1, 0, 0);
+    m_pDoc->SetValue(aB1, 1.0);
+    m_pDoc->SetString(aA1, u"=IF(B1=1;PY(\"plot\");7)"_ustr);
+    m_pDoc->CalcAll();
+    completeImage(kPngTallB64);
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetCellResultType() == formula::svImage);
+
+    // Switch to the non-image branch.
+    m_pDoc->SetValue(aB1, 0.0);
+    CPPUNIT_ASSERT_EQUAL(7.0, m_pDoc->GetValue(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetCellResultType() != formula::svImage);
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Sheet operations and undo
+// Filling an image formula across cells should give each copy its own request and image.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageFillRight)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    enterImageCell(*m_pDoc, aA1);
+
+    // Fill A1 right to E1. A1 keeps its image.
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectTable(0, true);
+    aMark.SetMarkArea(ScRange(0, 0, 0, 4, 0, 0));
+    m_pDoc->Fill(0, 0, 0, 0, nullptr, aMark, 4, FILL_TO_RIGHT, FILL_SIMPLE);
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aA1));
+
+    // Each cell position is cached separately. Every copy stays #BUSY! until its reply arrives.
+    for (SCCOL nCol = 1; nCol <= 4; ++nCol)
+    {
+        const ScAddress aCopy(nCol, 0, 0);
+        CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aCopy));
+        completeImage(kPngTallB64);
+        CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aCopy));
+    }
+    std::string aLast;
+    CPPUNIT_ASSERT_EQUAL(0, takeRequests(aLast));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Inserting a row above an image cell should shift the cell and keep its image.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageInsertRow)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aB2(1, 1, 0);
+    enterImageCell(*m_pDoc, aB2);
+
+    CPPUNIT_ASSERT(m_pDoc->InsertRow(ScRange(0, 0, 0, m_pDoc->MaxCol(), 0, 0)));
+    const ScAddress aB3(1, 2, 0);
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aB3));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Undoing the deletion of a sheet should restore its image cell without sending a new
+// request on recalculation.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageDeleteSheetUndo)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    // Add a second sheet to allow deleting Py.
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    m_pDoc->InsertTab(1, u"Other"_ustr);
+    const ScAddress aB2(1, 1, 0);
+    enterImageCell(*m_pDoc, aB2);
+
+    CPPUNIT_ASSERT(m_xDocShell->GetDocFunc().DeleteTable(0, true));
+    m_pDoc->GetUndoManager()->Undo();
+
+    // Recalculating the restored cell should reuse the cached image.
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aB2));
+    m_pDoc->CalcAll();
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aB2));
+    std::string aLast;
+    CPPUNIT_ASSERT_EQUAL(0, takeRequests(aLast));
+
+    m_pDoc->DeleteTab(1);
+    m_pDoc->DeleteTab(0);
+}
+
+// Undoing Delete Contents on an image cell should restore the cell and its image.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageDeleteContentsUndo)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aB2(1, 1, 0);
+    enterImageCell(*m_pDoc, aB2);
+
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    aMark.SetMarkArea(ScRange(aB2));
+    CPPUNIT_ASSERT(
+        m_xDocShell->GetDocFunc().DeleteContents(aMark, InsertDeleteFlags::CONTENTS, true, false));
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aB2));
+
+    m_pDoc->GetUndoManager()->Undo();
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), imageSizeAt(*m_pDoc, aB2));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Error cases: image errors
+// An error in the user's code should clear a previous image and show #VALUE!.
+CPPUNIT_TEST_FIXTURE(PythonComputeTest, testPythonComputeImageErrorClears)
+{
+    KitBrokers aKitBrokers;
+    ResetAddIn aReset;
+
+    m_pDoc->InsertTab(0, u"Py"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aB1(1, 0, 0);
+    m_pDoc->SetValue(aB1, 1.0);
+    m_pDoc->SetString(aA1, u"=PY(\"plot\";B1)"_ustr);
+    m_pDoc->CalcAll();
+    completeImage(kPngTallB64);
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetCellResultType() == formula::svImage);
+
+    // Trigger a recalculation and reply with an error.
+    m_pDoc->SetValue(aB1, 2.0);
+    m_pDoc->CalcAll();
+    tools::JsonWriter aWriter;
+    aWriter.put("id", takeOneRequestId());
+    aWriter.put("status", "error");
+    aWriter.put("error", "boom");
+    complete(aWriter.finishAndGetAsOString());
+
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aA1)->GetCellResultType() != formula::svImage);
 
     m_pDoc->DeleteTab(0);
 }

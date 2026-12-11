@@ -84,6 +84,7 @@ $(eval $(call gb_Module_add_check_targets,sc,\
 ifneq ($(filter PYTHON_COMPUTE,$(BUILD_TYPE)),)
 ifeq ($(OS),LINUX)
 $(eval $(call gb_Module_add_check_targets,sc,\
+	CppunitTest_sc_tiledrendering_pythoncompute \
 	CppunitTest_sc_ucalc_pythoncompute \
 ))
 endif

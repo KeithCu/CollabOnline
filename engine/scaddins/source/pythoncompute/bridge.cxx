@@ -427,7 +427,9 @@ extern "C" SAL_DLLPUBLIC_EXPORT int pythoncompute_complete(const char* jsonUtf8,
     {
         cpo::uno::Any aResult;
         OUString sErr;
-        const ResultKind eKind = jsonResultToAny(json, aResult, sErr, &sId);
+        // Skip conversion and image decoding unless the reply id is still pending.
+        const auto isPending = [&s](const OUString& rId) { return s.aPending.contains(rId); };
+        const ResultKind eKind = jsonResultToAny(json, aResult, sErr, &sId, isPending);
         if (sId.isEmpty())
         {
             SAL_INFO("scaddins.pythoncompute", "complete: invalid body bytes=" << len);

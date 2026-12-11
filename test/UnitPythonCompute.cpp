@@ -192,6 +192,7 @@ public:
         KitFrame, ///< malformed frames dropped, codeless or oversized ones refused,
                   ///< in-flight duplicate dropped
         QueuedDuplicate, ///< repeated id waiting in the queue is dropped
+        Images, ///< valid, invalid, and oversized image replies
     };
 
 private:
@@ -247,8 +248,8 @@ private:
     std::atomic<bool> _slowHeld{ false };
     std::optional<std::chrono::steady_clock::time_point> _slowSeen; ///< main thread only
     bool _queuedReleased = false; ///< QueuedDuplicate, main thread: queued POST answered
-    /// ServiceErrors: the error texts the kit got as transient errors. Static: the kit's socket
-    /// keeps the instance that was running when it connected, so another may see the frame.
+    /// ServiceErrors, Images: transient error texts received by the kit. Static because the kit
+    /// socket keeps the connecting instance and another instance may receive the frame.
     /// Also guards InjectedErrors and InjectedReplies.
     static inline std::mutex TransientErrorsMutex;
     static inline std::set<std::string> TransientErrors;
@@ -363,6 +364,7 @@ private:
             case Scenario::Multipart: return "UnitPythonComputeMultipart";
             case Scenario::KitFrame: return "UnitPythonComputeKitFrame";
             case Scenario::QueuedDuplicate: return "UnitPythonComputeQueuedDuplicate";
+            case Scenario::Images: return "UnitPythonComputeImages";
         }
         return "UnitPythonCompute";
     }
@@ -596,6 +598,35 @@ private:
         if (code.starts_with("big-"))
             return answerTooLarge(socket, code);
 
+        // Serve plot replies: valid PNG for plot=null and plot=7, non-image bytes for plot_bad,
+        // and oversized data for plot_big.
+        if (code == "plot=null" || code == "plot=7" || code == "plot_bad" || code == "plot_big")
+        {
+            // 1x1 PNG image.
+            std::string data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAA"
+                               "DUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+            if (code == "plot_bad")
+                data = "aGVsbG8="; // "hello"
+            else if (code == "plot_big")
+                data = std::string(kSmallReplyCap + 512, 'A');
+            Poco::JSON::Object::Ptr image = new Poco::JSON::Object();
+            image->set("format", "png");
+            image->set("data_b64", data);
+            Poco::JSON::Array::Ptr images = new Poco::JSON::Array();
+            images->add(image);
+            Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
+            body->set("status", "ok");
+            if (code == "plot=7")
+                body->set("result", 7);
+            else
+                body->set("result", Poco::Dynamic::Var()); // an empty Var is written as null
+            body->set("images", images);
+            http::Response response(http::StatusCode::OK);
+            response.setBody(JsonUtil::jsonToString(body), "application/json; charset=utf-8");
+            socket->sendAndShutdown(response);
+            return;
+        }
+
         // "result=N" gives N.
         LOK_ASSERT(code.starts_with("result="));
         const std::string body = R"({"status":"ok","result":)" + code.substr(7) + '}';
@@ -687,6 +718,7 @@ private:
             case Scenario::TooLarge:
             case Scenario::ViewClosed: return 1;
             case Scenario::ResponseTooLarge: return 2;
+            case Scenario::Images: return 4;
             case Scenario::ServiceErrors: return 7;
             case Scenario::QueueFifo: return kQueueTotal;
             case Scenario::CloseMidFlight: return kInFlight;
@@ -715,7 +747,7 @@ public:
         int cap = kDefaultPayloadCap;
         if (_scenario == Scenario::TooLarge)
             cap = kSmallPayloadCap;
-        else if (_scenario == Scenario::ResponseTooLarge)
+        else if (_scenario == Scenario::ResponseTooLarge || _scenario == Scenario::Images)
             cap = kSmallReplyCap;
         config.setInt("security.python_compute.max_payload_bytes", cap);
     }
@@ -930,6 +962,20 @@ public:
                 enterPy(0, "A2", "big-unsized", "#VALUE!");
                 recalc(0);
                 break;
+            case Scenario::Images:
+                {
+                    // Clear transient errors recorded by earlier scenarios.
+                    std::lock_guard<std::mutex> lock(TransientErrorsMutex);
+                    TransientErrors.clear();
+                }
+                // Image cells should display empty text even when the reply also carries a value.
+                enterPy(0, "A1", "plot=null", "");
+                enterPy(0, "A2", "plot=7", "");
+                enterPy(0, "A3", "plot_bad", "#VALUE!");
+                // Oversized image replies should fail with #VALUE!.
+                enterPy(0, "A4", "plot_big", "#VALUE!");
+                recalc(0);
+                break;
             case Scenario::ServiceErrors:
                 enterPy(0, "A1", "hang", "#VALUE!");
                 enterPy(0, "A2", "http500", "#VALUE!");
@@ -1136,6 +1182,18 @@ public:
                         // delivering its error text instead of a request timeout.
                         LOK_ASSERT_MESSAGE("slow", TransientErrors.count("slow") == 1);
                     }
+                    if (_scenario == Scenario::Images)
+                    {
+                        // Oversized image replies should report a transient error without leaking
+                        // the image payload text.
+                        std::lock_guard<std::mutex> lock(TransientErrorsMutex);
+                        LOK_ASSERT(!TransientErrors.empty());
+                        for (const std::string& error : TransientErrors)
+                        {
+                            LOK_ASSERT(!error.empty());
+                            LOK_ASSERT_MESSAGE(error, error.find("data_b64") == std::string::npos);
+                        }
+                    }
                     finish(std::string(name(_scenario)) + ": cells as expected");
                     return;
                 }
@@ -1166,7 +1224,7 @@ UnitBase** unit_create_wsd_multi(void)
 {
     using S = UnitPythonCompute::Scenario;
     // Load first: forkit keeps Load's config, and Disabled needs a kit forked with enable on.
-    return new UnitBase*[13]{ new UnitPythonCompute(S::Load),
+    return new UnitBase*[14]{ new UnitPythonCompute(S::Load),
                               new UnitPythonCompute(S::Disabled),
                               new UnitPythonCompute(S::TooLarge),
                               new UnitPythonCompute(S::CloseMidFlight),
@@ -1178,6 +1236,7 @@ UnitBase** unit_create_wsd_multi(void)
                               new UnitPythonCompute(S::Multipart),
                               new UnitPythonCompute(S::KitFrame),
                               new UnitPythonCompute(S::QueuedDuplicate),
+                              new UnitPythonCompute(S::Images),
                               nullptr };
 }
 

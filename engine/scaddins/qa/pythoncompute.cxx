@@ -11,6 +11,7 @@
 
 #include <test/bootstrapfixture.hxx>
 
+#include <com/sun/star/graphic/XGraphic.hpp>
 #include <com/sun/star/lang/IllegalArgumentException.hpp>
 #include <com/sun/star/lang/XMultiServiceFactory.hpp>
 #include <com/sun/star/sheet/ResultEvent.hpp>
@@ -25,24 +26,42 @@
 #include <cpo/uno/XInterface.hpp>
 
 #include <osl/process.h>
+#include <comphelper/base64.hxx>
 #include <comphelper/processfactory.hxx>
 #include <cppuhelper/implbase.hxx>
 #include <formula/errorcodes.hxx>
 #include <o3tl/safeint.hxx>
+#include <rtl/crc.h>
 #include <rtl/ref.hxx>
+#include <rtl/strbuf.hxx>
 #include <tools/json_writer.hxx>
+#include <tools/stream.hxx>
+#include <tools/zcodec.hxx>
+#include <vcl/BitmapPalette.hxx>
+#include <vcl/TypeSerializer.hxx>
+#include <vcl/animate/Animation.hxx>
+#include <vcl/animate/AnimationFrame.hxx>
+#include <vcl/bitmap.hxx>
+#include <vcl/filter/PngImageWriter.hxx>
+#include <vcl/gdimtf.hxx>
+#include <vcl/graph.hxx>
+#include <vcl/graphicfilter.hxx>
+#include <vcl/metaact.hxx>
 #include <vcl/scheduler.hxx>
 #include <vcl/svapp.hxx>
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
+#include <initializer_list>
 #include <sstream>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <anyjson.hxx>
@@ -223,6 +242,14 @@ double gridNumber(const cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>>& r
 }
 
 table::CellAddress cellA1() { return table::CellAddress(0, 0, 0); }
+
+// 10x1 and 1x2 PNG images with distinct dimensions.
+constexpr char kPngWideB64[]
+    = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAABCAIAAABol6gpAAAA"
+      "DUlEQVR42mNgaGDAgwBNnwUB+nIJ0wAAAABJRU5ErkJggg==";
+constexpr char kPngTallB64[]
+    = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAAEE"
+      "lEQVR4nGNgaGBgYGhgAAAECAEBg8CJQQAAAABJRU5ErkJggg==";
 
 /** The id of the one request the AddIn queued since the last take; fails if none. */
 OUString takeEmittedId()
@@ -1233,13 +1260,25 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonRejectsInvalidUtf8)
             = std::string(R"({"id":"1","status":"error","error":"x)") + pBad + "\"}";
         CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(sJson, aOut, sErr));
     }
-    // An overlong NUL should be rejected in the result, a key, an unknown member, or images.
+    // An overlong NUL should be rejected in the result, a key, or an unknown member's string.
     for (const char* pJson : { "{\"id\":\"1\",\"result\":\"\xC0\x80\"}",
                                "{\"id\":\"1\",\"result\":1,\"\xC0\x80\":0}",
-                               "{\"id\":\"1\",\"result\":1,\"stdout\":\"\xC0\x80\"}",
-                               "{\"id\":\"1\",\"result\":1,\"images\":[{\"format\":\"\xC0\x80\"}]}" })
+                               "{\"id\":\"1\",\"result\":1,\"stdout\":\"\xC0\x80\"}" })
         CPPUNIT_ASSERT_EQUAL_MESSAGE(pJson, ResultKind::ServiceError,
                                      jsonResultToAny(pJson, aOut, sErr));
+    // Reject invalid UTF-8 in an images string even beside a valid image.
+    {
+        tools::JsonWriter aWriter;
+        aWriter.put("id", "1");
+        {
+            auto aImages = aWriter.startArray("images");
+            auto aEntry = aWriter.startStruct();
+            aWriter.put("format", "\xC0\x80");
+            aWriter.put("data_b64", kPngTallB64);
+        }
+        CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError,
+                             jsonResultToAny(aWriter.finishAndGetAsStdString(), aOut, sErr));
+    }
     // Valid multi-byte text still parses.
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError,
                          jsonResultToAny("{\"id\":\"1\",\"status\":\"error\",\"error\":"
@@ -1421,15 +1460,6 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonResultToAny)
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(R"({"id":"1","status":"ok","result":"\uD83D"})", aOut, sErr));
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(
         R"({"id":"1","status":"ok","result":1} trailing)", aOut, sErr));
-
-    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, jsonResultToAny(
-        R"({"id":"1","status":"ok","result":null,"images":["a"]})", aOut, sErr));
-    CPPUNIT_ASSERT(aOut >>= s);
-    CPPUNIT_ASSERT_EQUAL(u"Image generated (plot insert not supported yet)"_ustr, s);
-    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, jsonResultToAny(
-        R"({"id":"1","status":"ok","result":[[]],"images":["a"]})", aOut, sErr));
-    CPPUNIT_ASSERT(aOut >>= s);
-    CPPUNIT_ASSERT_EQUAL(u"Image generated (plot insert not supported yet)"_ustr, s);
 
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(R"({"id":"1","status":"ok"})", aOut, sErr));
     CPPUNIT_ASSERT(aOut >>= fErr);
@@ -1735,12 +1765,18 @@ CPPUNIT_TEST_FIXTURE(Test, test_replyObjectInResult)
                                      jsonResultToAny(sJson, aOut, sErr));
     }
 
-    // Objects inside images and unknown members should still be allowed.
-    CPPUNIT_ASSERT_EQUAL(
-        ResultKind::Ok,
-        jsonResultToAny(
-            R"({"id":"1","result":1,"images":[{"format":"png"}],"meta":{"a":{"b":[{}]}}})",
-            aOut, sErr));
+    // Objects inside an unknown member should still be allowed.
+    tools::JsonWriter aWriter;
+    aWriter.put("id", "1");
+    aWriter.put("result", 1);
+    {
+        auto aMeta = aWriter.startNode("meta");
+        auto aA = aWriter.startNode("a");
+        auto aB = aWriter.startArray("b");
+        auto aObj = aWriter.startStruct();
+    }
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok,
+                         jsonResultToAny(aWriter.finishAndGetAsStdString(), aOut, sErr));
     double f = 0;
     CPPUNIT_ASSERT(aOut >>= f);
     CPPUNIT_ASSERT_EQUAL(1.0, f);
@@ -1841,6 +1877,396 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonEmptyRowBesideRowIsServiceError)
     });
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(aEmptyThenRow, aOut, sErr));
 }
+
+// Build an ok reply for request "1" with data_b64 entries aImages and optional number oResult.
+std::string imageReply(std::initializer_list<std::string_view> aImages,
+                       std::optional<double> oResult = std::nullopt)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", "1");
+    aWriter.put("status", "ok");
+    if (oResult)
+        aWriter.put("result", *oResult);
+    {
+        auto aArray = aWriter.startArray("images");
+        for (const std::string_view& rImage : aImages)
+        {
+            auto aEntry = aWriter.startStruct();
+            aWriter.put("format", "png");
+            aWriter.put("data_b64", rImage);
+        }
+    }
+    return aWriter.finishAndGetAsStdString();
+}
+
+// Build an ok reply for request "1" using fillImages to populate the images array.
+template <typename F> std::string imageReplyWith(F fillImages)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", "1");
+    aWriter.put("status", "ok");
+    {
+        auto aArray = aWriter.startArray("images");
+        fillImages(aWriter);
+    }
+    return aWriter.finishAndGetAsStdString();
+}
+
+// Encode rBytes as base64.
+std::string base64Of(const cpo::uno::Sequence<sal_Int8>& rBytes)
+{
+    OStringBuffer aBuffer;
+    comphelper::Base64::encode(aBuffer, rBytes);
+    return std::string(std::string_view(aBuffer));
+}
+
+// Encode aText bytes as base64.
+std::string base64Of(std::string_view aText)
+{
+    return base64Of(cpo::uno::Sequence<sal_Int8>(reinterpret_cast<const sal_Int8*>(aText.data()),
+                                                 static_cast<sal_Int32>(aText.size())));
+}
+
+// Export rGraphic in the format named by aFormat.
+cpo::uno::Sequence<sal_Int8> exportedBytes(const Graphic& rGraphic, std::u16string_view aFormat)
+{
+    GraphicFilter& rFilter = GraphicFilter::GetGraphicFilter();
+    SvMemoryStream aStream;
+    CPPUNIT_ASSERT_EQUAL(ERRCODE_NONE,
+                         rFilter.ExportGraphic(rGraphic, u"", aStream,
+                                               rFilter.GetExportFormatNumberForShortName(aFormat)));
+    return cpo::uno::Sequence<sal_Int8>(static_cast<const sal_Int8*>(aStream.GetData()),
+                                        static_cast<sal_Int32>(aStream.TellEnd()));
+}
+
+// Export rGraphic in format aFormat and encode as base64.
+std::string exportedAs(const Graphic& rGraphic, std::u16string_view aFormat)
+{
+    return base64Of(exportedBytes(rGraphic, aFormat));
+}
+
+// Create a black PNG of nWidth by nHeight pixels.
+cpo::uno::Sequence<sal_Int8> blackPngBytes(tools::Long nWidth, tools::Long nHeight)
+{
+    Bitmap aBitmap(Size(nWidth, nHeight), vcl::PixelFormat::N8_BPP, &Bitmap::GetGreyPalette(256));
+    aBitmap.Erase(COL_BLACK);
+    SvMemoryStream aStream;
+    vcl::PngImageWriter aWriter(aStream);
+    CPPUNIT_ASSERT(aWriter.write(Graphic(aBitmap)));
+    return cpo::uno::Sequence<sal_Int8>(static_cast<const sal_Int8*>(aStream.GetData()),
+                                        static_cast<sal_Int32>(aStream.TellEnd()));
+}
+
+// Create a base64-encoded black PNG of nWidth by nHeight pixels.
+std::string blackPng(tools::Long nWidth, tools::Long nHeight)
+{
+    return base64Of(blackPngBytes(nWidth, nHeight));
+}
+
+// Build a base64 24-bit top-down BMP with negative height in the header.
+std::string topDownBmp(sal_Int32 nWidth, sal_Int32 nHeight)
+{
+    constexpr sal_uInt16 nBitsPerPixel = 24;
+    const sal_uInt32 nRowBytes = static_cast<sal_uInt32>((nWidth * nBitsPerPixel / 8 + 3) & ~3);
+    cpo::uno::Sequence<sal_Int8> aBmp(
+        static_cast<sal_Int32>(54 + nRowBytes * static_cast<sal_uInt32>(nHeight)));
+    sal_Int8* pBmp = aBmp.getArray();
+    const auto set32 = [pBmp](std::size_t nAt, sal_uInt32 nValue) {
+        for (std::size_t nByte = 0; nByte != 4; ++nByte)
+            pBmp[nAt + nByte] = static_cast<sal_Int8>(nValue >> (8 * nByte));
+    };
+    pBmp[0] = 'B';
+    pBmp[1] = 'M';
+    set32(2, static_cast<sal_uInt32>(aBmp.getLength()));
+    set32(10, 54);
+    set32(14, 40);
+    set32(18, static_cast<sal_uInt32>(nWidth));
+    set32(22, static_cast<sal_uInt32>(-nHeight));
+    pBmp[26] = 1; // planes
+    pBmp[28] = static_cast<sal_Int8>(nBitsPerPixel); // bits per pixel
+    set32(34, nRowBytes * static_cast<sal_uInt32>(nHeight));
+    set32(38, 2835);
+    set32(42, 2835);
+    for (sal_Int32 nAt = 54; nAt < aBmp.getLength(); ++nAt)
+        pBmp[nAt] = static_cast<sal_Int8>(0x80);
+    return base64Of(aBmp);
+}
+
+// Extract the Graphic from rAny, failing the test if absent.
+Graphic graphicOf(const cpo::uno::Any& rAny)
+{
+    cpo::uno::Reference<css::graphic::XGraphic> xGraphic;
+    CPPUNIT_ASSERT(rAny >>= xGraphic);
+    CPPUNIT_ASSERT(xGraphic.is());
+    return Graphic(xGraphic);
+}
+
+// Check that sReply is refused as #VALUE! for an invalid image, tagging failures with sRow.
+void assertImageRefused(std::string_view sReply, std::string_view sRow = {})
+{
+    const std::string sMessage
+        = sRow.empty() ? std::string(sReply.substr(0, 200)) : std::string(sRow);
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(sMessage, ResultKind::ImageRefused,
+                                 co::pythoncompute::jsonResultToAny(sReply, aOut, sErr));
+    double fErr = 0;
+    CPPUNIT_ASSERT_MESSAGE(sMessage, aOut >>= fErr);
+    CPPUNIT_ASSERT_EQUAL_MESSAGE(sMessage, FormulaError::NoValue, GetDoubleErrorValue(fErr));
+}
+
+// Image results
+// An ok reply with one image should decode to a bitmap graphic of the expected size.
+CPPUNIT_TEST_FIXTURE(Test, test_imageResultIsGraphic)
+{
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok,
+                         co::pythoncompute::jsonResultToAny(imageReply({ kPngTallB64 }), aOut,
+                                                            sErr));
+
+    const Graphic aGraphic = graphicOf(aOut);
+    CPPUNIT_ASSERT_EQUAL(GraphicType::Bitmap, aGraphic.GetType());
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), aGraphic.GetSizePixel());
+}
+
+// A reply with both an image and a result value should return the image.
+CPPUNIT_TEST_FIXTURE(Test, test_imageWinsOverResult)
+{
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok,
+                         co::pythoncompute::jsonResultToAny(imageReply({ kPngTallB64 }, 7.0),
+                                                            aOut, sErr));
+    CPPUNIT_ASSERT_EQUAL(Size(1, 2), graphicOf(aOut).GetSizePixel());
+}
+
+// A reply with several images should return only the first image.
+CPPUNIT_TEST_FIXTURE(Test, test_imageFirstOfSeveral)
+{
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL(
+        ResultKind::Ok,
+        co::pythoncompute::jsonResultToAny(imageReply({ kPngWideB64, kPngTallB64 }), aOut, sErr));
+
+    // 10x1 is the first image, 1x2 is the second.
+    CPPUNIT_ASSERT_EQUAL(Size(10, 1), graphicOf(aOut).GetSizePixel());
+}
+
+// An empty images array with a null result should produce an empty cell.
+CPPUNIT_TEST_FIXTURE(Test, test_imageEmptyArrayIsNoImage)
+{
+    cpo::uno::Any aOut;
+    OUString sErr;
+    tools::JsonWriter aWriter;
+    aWriter.put("id", "1");
+    aWriter.put("status", "ok");
+    aWriter.putNull("result");
+    {
+        auto aArray = aWriter.startArray("images");
+    }
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, co::pythoncompute::jsonResultToAny(
+                                             aWriter.finishAndGetAsStdString(), aOut, sErr));
+    CPPUNIT_ASSERT_EQUAL(OUString(), aOut.get<OUString>());
+}
+
+// A top-down BMP with a negative header height should decode normally.
+CPPUNIT_TEST_FIXTURE(Test, test_imageTopDownBmp)
+{
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, co::pythoncompute::jsonResultToAny(
+                                             imageReply({ topDownBmp(2, 3) }), aOut, sErr));
+    CPPUNIT_ASSERT_EQUAL(Size(2, 3), graphicOf(aOut).GetSizePixel());
+}
+
+// Error cases: malformed JSON and reply structure
+// An error reply should return #VALUE! even when it also carries a valid image.
+CPPUNIT_TEST_FIXTURE(Test, test_imageErrorReplyHasNoImage)
+{
+    tools::JsonWriter aWriter;
+    aWriter.put("id", "1");
+    aWriter.put("status", "error");
+    aWriter.put("error", "boom");
+    {
+        auto aArray = aWriter.startArray("images");
+        auto aEntry = aWriter.startStruct();
+        aWriter.put("data_b64", kPngTallB64);
+    }
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, co::pythoncompute::jsonResultToAny(
+                                                       aWriter.finishAndGetAsStdString(), aOut,
+                                                       sErr));
+    CPPUNIT_ASSERT_EQUAL(u"boom"_ustr, sErr);
+    double fErr = 0;
+    CPPUNIT_ASSERT(aOut >>= fErr);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fErr));
+}
+
+// Malformed JSON after a valid first image entry should still reject the reply.
+CPPUNIT_TEST_FIXTURE(Test, test_imagesMalformedIsError)
+{
+    const std::string aReply = imageReply({ kPngTallB64, kPngWideB64 });
+    const auto withTail = [&aReply](std::string_view aTail) {
+        std::string aWithTail(aReply);
+        aWithTail.insert(aReply.rfind(']'), aTail);
+        return aWithTail;
+    };
+    for (const char* pTail : { ",", R"(,{"a": })" })
+    {
+        cpo::uno::Any aOut;
+        OUString sErr;
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(
+            pTail, ResultKind::ServiceError,
+            co::pythoncompute::jsonResultToAny(withTail(pTail), aOut, sErr));
+        double fErr = 0;
+        CPPUNIT_ASSERT_MESSAGE(pTail, aOut >>= fErr);
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(pTail, FormulaError::NoValue, GetDoubleErrorValue(fErr));
+    }
+}
+
+// A first image entry without a non-empty data_b64 string should return #VALUE! even when
+// a later entry is valid.
+CPPUNIT_TEST_FIXTURE(Test, test_imageEntryWithoutDataIsError)
+{
+    const std::pair<std::string_view, void (*)(tools::JsonWriter&)> aRows[]
+        = { { "string entry", [](tools::JsonWriter& rW) { rW.putSimpleValue(u"a"); } },
+            { "no data_b64",
+              [](tools::JsonWriter& rW) {
+                  auto aEntry = rW.startStruct();
+                  rW.put("format", "png");
+              } },
+            { "null data_b64",
+              [](tools::JsonWriter& rW) {
+                  auto aEntry = rW.startStruct();
+                  rW.putNull("data_b64");
+              } },
+            { "number data_b64",
+              [](tools::JsonWriter& rW) {
+                  auto aEntry = rW.startStruct();
+                  rW.put("data_b64", 5);
+              } },
+            { "empty data_b64",
+              [](tools::JsonWriter& rW) {
+                  auto aEntry = rW.startStruct();
+                  rW.put("data_b64", "");
+              } } };
+    for (const auto& [sRow, pFirst] : aRows)
+    {
+        assertImageRefused(imageReplyWith([pFirst](tools::JsonWriter& rW) {
+                               pFirst(rW);
+                               auto aGood = rW.startStruct();
+                               rW.put("data_b64", kPngTallB64);
+                           }),
+                           sRow);
+    }
+}
+
+// Error cases: bad base64 and refused formats
+// Base64 with a bad character, bad padding, whitespace, or a cut-off group should return
+// #VALUE! even when a later entry is valid.
+CPPUNIT_TEST_FIXTURE(Test, test_imageCorruptBase64IsError)
+{
+    std::string aGarbled(kPngTallB64);
+    aGarbled.replace(8, 4, "!!!!");
+    const std::string aGarbageAfter = std::string(kPngTallB64) + "!!!!";
+    const std::string aTruncated(kPngTallB64, 10);
+    // Insert four whitespace chars to keep length a multiple of four.
+    const std::string aSpaced = std::string(kPngTallB64).insert(4, " \n\t ");
+    // Insert four URL-safe chars to keep length a multiple of four.
+    const std::string aUrlSafe = std::string(kPngTallB64).insert(4, "-_-_");
+    // Use a BMP ending in "==" to test invalid trailing padding and suffix groups.
+    const std::string aBmp = topDownBmp(1, 1);
+    CPPUNIT_ASSERT(aBmp.ends_with("=="));
+    // Turn "==" into "AA" and append "A===" to make three trailing pads the only fault.
+    const std::string aThreePads = aBmp.substr(0, aBmp.size() - 2) + "AAA===";
+    // Test an unpadded BMP with one extra trailing character or '='.
+    const std::string aUnpadded = topDownBmp(2, 3); // 78 bytes, 104 characters, no '='
+    const std::pair<std::string_view, std::string> aRows[]
+        = { { "garbled", aGarbled },
+            { "garbage after", aGarbageAfter },
+            { "truncated", aTruncated },
+            { "space", aSpaced },
+            { "URL-safe", aUrlSafe },
+            { "AA=A after the pad", aBmp + "AA=A" },
+            { "AAAA after the pad", aBmp + "AAAA" },
+            { "A=== after the pad", aBmp + "A===" },
+            { "three pads", aThreePads },
+            { "one character after", aUnpadded + "A" },
+            { "one pad after", aUnpadded + "=" } };
+    for (const auto& [sRow, rBad] : aRows)
+        assertImageRefused(imageReply({ rBad, kPngTallB64 }), sRow);
+}
+
+// Valid base64 that is not an image should return #VALUE! without falling back to a result
+// value.
+CPPUNIT_TEST_FIXTURE(Test, test_imageNotDecodableIsError)
+{
+    // Base64 of "hello" without and with a numeric result.
+    assertImageRefused(imageReply({ "aGVsbG8=" }));
+
+    assertImageRefused(imageReply({ "aGVsbG8=" }, 7.0));
+}
+
+// Unsupported image formats WMF, SVG, SVGZ, TIFF, GIF, and WebP should return #VALUE!.
+CPPUNIT_TEST_FIXTURE(Test, test_imageRefusedFormatIsError)
+{
+    GDIMetaFile aMtf;
+    aMtf.AddAction(new MetaRectAction(tools::Rectangle(0, 0, 100, 100)));
+    aMtf.SetPrefSize(Size(100, 100));
+    aMtf.SetPrefMapMode(MapMode(MapUnit::Map100thMM));
+    Bitmap aBitmap(Size(2, 2), vcl::PixelFormat::N24_BPP);
+    aBitmap.Erase(COL_BLACK);
+    const std::pair<std::string_view, std::string> aRows[]
+        = { { "WMF", exportedAs(Graphic(aMtf), u"WMF") },
+            { "SVG", base64Of(R"(<svg xmlns="http://www.w3.org/2000/svg" )"
+                              R"(width="10" height="10">)"
+                              R"(<rect width="10" height="10"/></svg>)") },
+            { "SVGZ",
+              std::string("H4sIAAAAAAAAA7MpLktXqMjNySu2VcooKSmw0tcvLy/XKzfWyy9K1zcyMDDQB6pQUijP"
+                          "TCnJsFUyNFBSyEjNTM8oAbPtbIpSk0twSOrb2YD02gEAJzw/6WMAAAA=") },
+            { "TIFF", exportedAs(Graphic(aBitmap), u"TIF") },
+            { "GIF", exportedAs(Graphic(aBitmap), u"GIF") },
+            { "WebP", exportedAs(Graphic(aBitmap), u"WEBP") } };
+    for (const auto& [sRow, rImage] : aRows)
+        assertImageRefused(imageReply({ rImage }), sRow);
+}
+
+// Error cases: size, pixel, and chunk limits
+// An image at the 4096x4096 pixel limit should decode, and one pixel wider should return
+// #VALUE!.
+CPPUNIT_TEST_FIXTURE(Test, test_imagePixelLimit)
+{
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL(ResultKind::Ok, co::pythoncompute::jsonResultToAny(
+                                             imageReply({ blackPng(4096, 4096) }), aOut, sErr));
+    CPPUNIT_ASSERT_EQUAL(Size(4096, 4096), graphicOf(aOut).GetSizePixel());
+
+    assertImageRefused(imageReply({ blackPng(4097, 4096) }));
+}
+
+// Base64 data at 16 MiB should be checked and refused permanently, while one byte over
+// should fail as a transient #VALUE!.
+CPPUNIT_TEST_FIXTURE(Test, test_imageByteLimit)
+{
+    // 16 MiB of valid base64 passes the byte limit and fails as non-image data.
+    constexpr std::size_t nLimit = 16 * 1024 * 1024;
+    assertImageRefused(imageReply({ std::string(nLimit, 'A') }), "16 MiB");
+
+    // One byte over the limit fails as transient before the base64 length check runs.
+    cpo::uno::Any aOut;
+    OUString sErr;
+    CPPUNIT_ASSERT_EQUAL(ResultKind::TransientError,
+                         co::pythoncompute::jsonResultToAny(
+                             imageReply({ std::string(nLimit + 1, 'A') }), aOut, sErr));
+    double fErr = 0;
+    CPPUNIT_ASSERT(aOut >>= fErr);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fErr));
+}
+
 }
 
 CPPUNIT_PLUGIN_IMPLEMENT();
