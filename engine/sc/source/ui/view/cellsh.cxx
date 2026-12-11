@@ -436,6 +436,15 @@ void ScCellShell::GetCellState( SfxItemSet& rSet )
                     bDisable = rDoc.GetNote(aPos) == nullptr;
                 }
                 break;
+            case SID_CELL_IMAGE_TO_PICTURE:
+                {
+                    // Adds a drawing object and leaves the cells alone, so a matrix cell does not
+                    // disable it; HasCellImage decides whether it is enabled. The context menu
+                    // of the browser leaves a disabled entry out.
+                    bNeedEdit = false;
+                    bDisable = !GetViewData().GetViewShell()->HasCellImage();
+                }
+                break;
         }
         if (!bDisable && bNeedEdit)
             if (!rDoc.IsBlockEditable( aCursor.Tab(), aCursor.Col(),aCursor.Row(),

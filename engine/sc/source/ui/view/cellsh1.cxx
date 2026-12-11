@@ -353,6 +353,7 @@ void ScCellShell::ExecuteEdit( SfxRequest& rReq )
             case SID_OPENDLG_CURRENTCONDFRMT:
             case SID_OPENDLG_COLORSCALE:
             case SID_OPENDLG_DATABAR:
+            case SID_CELL_IMAGE_TO_PICTURE:
                 pScMod->InputEnterHandler();
                 pTabViewShell->UpdateInputHandler();
             break;
@@ -1238,6 +1239,13 @@ void ScCellShell::ExecuteEdit( SfxRequest& rReq )
             pTabViewShell->DeleteContents(InsertDeleteFlags::SPARKLINES);
 
             rReq.Done();
+        }
+        break;
+
+        case SID_CELL_IMAGE_TO_PICTURE:
+        {
+            if (pTabViewShell->InsertCellImagePicture())
+                rReq.Done();
         }
         break;
 

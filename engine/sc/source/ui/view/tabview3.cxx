@@ -553,6 +553,7 @@ void ScTabView::CellContentChanged()
 
     rBindings.Invalidate( SID_ATTR_SIZE );      // -> show error message
     rBindings.Invalidate( SID_THESAURUS );
+    rBindings.Invalidate( SID_CELL_IMAGE_TO_PICTURE );
     rBindings.Invalidate( SID_HYPERLINK_GETLINK );
     rBindings.Invalidate( SID_ROWCOL_SELCOUNT );
 

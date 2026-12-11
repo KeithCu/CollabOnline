@@ -31,13 +31,17 @@
 #include <sfx2/objsh.hxx>
 #include <sfx2/ipclient.hxx>
 #include <toolkit/helper/vclunohelper.hxx>
+#include <vcl/graph.hxx>
+#include <comphelper/scopeguard.hxx>
 #include <com/sun/star/embed/Aspects.hpp>
 #include <osl/diagnose.h>
 
 #include <document.hxx>
+#include <formulacell.hxx>
 #include <viewfunc.hxx>
 #include <tabvwsh.hxx>
 #include <drawview.hxx>
+#include <fuinsert.hxx>
 #include <scmod.hxx>
 #include <drwlayer.hxx>
 #include <drwtrans.hxx>
@@ -48,6 +52,10 @@
 #include <dragdata.hxx>
 #include <gridwin.hxx>
 #include <stlpool.hxx>
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
 
 bool bPasteIsMove = false;
 
@@ -71,6 +79,69 @@ static void lcl_AdjustInsertPos( ScViewData& rData, Point& rPos, const Size& rSi
     rPos.AdjustX(rSize.Width() / 2 );          // position at paste is center
     rPos.AdjustY(rSize.Height() / 2 );
 }
+
+namespace
+{
+// The size of a picture placed by Place Image over Cells, in 1/100 mm: the long side is 10 cm and
+// the short side follows the aspect of the image, at least 1 cm; 10 x 6 cm when the image has no
+// preferred size.
+Size logicSizeFromGraphic(const Graphic& rGraphic)
+{
+    constexpr tools::Long kLongSide = 10000;
+    constexpr tools::Long kShortMin = 1000;
+    constexpr tools::Long kDefaultH = 6000;
+    const Size aPref = rGraphic.GetPrefSize();
+    if (aPref.IsEmpty())
+        return Size(kLongSide, kDefaultH);
+    const tools::Long nWidth = aPref.Width();
+    const tools::Long nHeight = aPref.Height();
+    const tools::Long nLong = std::max(nWidth, nHeight);
+    const tools::Long nShort = std::max<tools::Long>(
+        kShortMin, std::lround(static_cast<double>(kLongSide) * std::min(nWidth, nHeight) / nLong));
+    if (nWidth >= nHeight)
+        return Size(kLongSide, nShort);
+    return Size(nShort, kLongSide);
+}
+
+struct CellImage
+{
+    ScAddress aPos;
+    const Graphic* pGraphic;
+};
+
+// The image formula result and address of the cursor cell, or of the origin of the merged range
+// the cursor is in. A shared document refuses the command, as the view locks its drawing layer. On
+// a protected sheet that cell must be editable apart from an array formula, as Insert Image asks
+// of the cursor cell there. A read-only document or view is left to the dispatcher, which does not
+// run the slot there. std::nullopt otherwise. With bMayInterpret false a dirty cell is not
+// calculated and its last result decides.
+std::optional<CellImage> getCellImage(const ScViewData& rViewData, bool bMayInterpret)
+{
+    const ScDocShell* pDocSh = rViewData.GetDocShell();
+    if (pDocSh && pDocSh->IsDocShared())
+        return std::nullopt;
+    ScDocument& rDoc = rViewData.GetDocument();
+    const SCTAB nTab = rViewData.CurrentTabForData();
+    SCCOL nCol = rViewData.GetCurX();
+    SCROW nRow = rViewData.GetCurY();
+    rDoc.ExtendOverlapped(nCol, nRow, nCol, nRow, nTab);
+    if (rDoc.IsTabProtected(nTab))
+    {
+        // An array formula does not refuse the command, which leaves the cells alone.
+        bool bOnlyNotBecauseOfMatrix = false;
+        if (!rDoc.IsBlockEditable(nTab, nCol, nRow, nCol, nRow, &bOnlyNotBecauseOfMatrix)
+            && !bOnlyNotBecauseOfMatrix)
+            return std::nullopt;
+    }
+    const ScAddress aPos(nCol, nRow, nTab);
+    ScFormulaCell* pCell = rDoc.GetFormulaCell(aPos);
+    const Graphic* pGraphic
+        = pCell ? (bMayInterpret ? pCell->GetGraphic() : pCell->GetRawGraphic()) : nullptr;
+    if (!pGraphic)
+        return std::nullopt;
+    return CellImage{ aPos, pGraphic };
+}
+} // namespace
 
 void ScViewFunc::PasteDraw( const Point& rLogicPos, SdrModel* pModel,
         bool bGroup, std::u16string_view rSrcShellID, std::u16string_view rDestShellID )
@@ -457,6 +528,66 @@ bool ScViewFunc::PasteGraphic( const Point& rPos, const Graphic& rGraphic,
         pGrafObj->SetGraphicLink( rFile );
 
     return bSuccess;
+}
+
+bool ScViewFunc::HasCellImage() const
+{
+    return getCellImage(GetViewData(), /*bMayInterpret*/ false).has_value();
+}
+
+bool ScViewFunc::InsertCellImagePicture()
+{
+    ScViewData& rViewData = GetViewData();
+    ScDocument& rDoc = rViewData.GetDocument();
+    const std::optional<CellImage> aCellImage = getCellImage(rViewData, /*bMayInterpret*/ true);
+    if (!aCellImage)
+        return false;
+    // The cell result owns *aCellImage->pGraphic; the picture gets a copy, which stays as it is
+    // when the cell gets another result.
+    const Graphic aGraphic(*aCellImage->pGraphic);
+    // A sheet view shows the draw page of its default view, so the picture is placed and anchored
+    // in the geometry of that sheet, at the address of the image cell.
+    const SCTAB nDrawTab = rDoc.GetDefaultViewTableNumber(aCellImage->aPos.Tab());
+    const tools::Rectangle aCellRect = ScDrawLayer::GetCellRect(
+        rDoc, ScAddress(aCellImage->aPos.Col(), aCellImage->aPos.Row(), nDrawTab),
+        /*bMergedCell*/ true);
+
+    MakeDrawLayer();
+    ScDrawView* pScDrawView = GetScDrawView();
+    SdrPageView* pPageView = pScDrawView ? pScDrawView->GetSdrPageView() : nullptr;
+    if (!pPageView)
+        return false;
+
+    // The picture starts at the far edge of the cell or merged range, so that it does not cover
+    // it: to the right of it, or to the left on a right-to-left sheet. A picture that would run
+    // past the end of the sheet is moved back onto the draw page, as FuInsertGraphic does. It is
+    // anchored to the cell that holds its top-left corner (top-right on a right-to-left sheet):
+    // the first visible cell after the image cell or merged range, in the row of its top, unless
+    // it was moved.
+    Size aSize = logicSizeFromGraphic(aGraphic);
+    const bool bRtl = rDoc.IsNegativePage(nDrawTab);
+    Point aTopLeft(bRtl ? aCellRect.Left() - aSize.Width() : aCellRect.Right(), aCellRect.Top());
+    ScLimitSizeOnDrawPage(aSize, aTopLeft, pPageView->GetPage()->GetSize());
+
+    ScDrawLayer* pLayer = static_cast<ScDrawLayer*>(&pScDrawView->GetModel());
+    rtl::Reference<SdrGrafObj> pGrafObj;
+    {
+        // The name, title and description the constructor takes from an SVG, and the generated
+        // name, belong to the one insert step that InsertObjectSafe records, so undo is off for
+        // them.
+        const bool bUndo = pLayer->IsUndoEnabled();
+        pLayer->EnableUndo(false);
+        comphelper::ScopeGuard aUndoGuard([pLayer, bUndo] { pLayer->EnableUndo(bUndo); });
+        pGrafObj = new SdrGrafObj(pScDrawView->getSdrModelFromSdrView(), aGraphic,
+                                  tools::Rectangle(aTopLeft, aSize));
+        pGrafObj->SetName(pLayer->GetNewGraphicName());
+    }
+
+    // Anchored before the insertion, which records its undo action and marks it, as in
+    // FuInsertGraphic.
+    ScDrawLayer::SetCellAnchoredFromPosition(*pGrafObj, rDoc, nDrawTab,
+                                             /*bResizeWithCell*/ false);
+    return pScDrawView->InsertObjectSafe(pGrafObj.get(), *pPageView);
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

@@ -85,7 +85,8 @@ const MenuCommands: MenuCommandsInterface = {
 				  'ConvertCalcTableToRange', 'HandleDuplicateRecords', 'RemoveDuplicates',
 				  'DatabaseSettings', 'FormatCellDialog', 'DeleteNote', 'SetAnchorToCell', 'SetAnchorToCellResize',
 				  'FormatSparklineMenu', 'InsertSparkline', 'DeleteSparkline', 'DeleteSparklineGroup',
-				  'EditSparklineGroup', 'EditSparkline', 'GroupSparklines', 'UngroupSparklines', 'AutoFill'],
+				  'EditSparklineGroup', 'EditSparkline', 'GroupSparklines', 'UngroupSparklines', 'AutoFill',
+				  'CellImageToPicture'],
 
 		presentation: ['SetDefault', 'TableInsertMenu',
 				  'InsertRowsBefore', 'InsertRowsAfter', 'InsertColumnsBefore', 'InsertColumnsAfter',

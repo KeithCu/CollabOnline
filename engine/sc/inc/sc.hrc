@@ -662,6 +662,7 @@ static_assert(SID_PREVIEW_END < SID_KEYFUNC_START, "calc slots ids trampling inf
 #define FID_CHG_REJECT_ALL          (SID_NEW_SLOTS+141)
 #define FID_CHG_NEXT                (SID_NEW_SLOTS+142)
 #define FID_CHG_PREV                (SID_NEW_SLOTS+143)
+#define SID_CELL_IMAGE_TO_PICTURE   (SID_NEW_SLOTS+144)
 
 // idl parameter
 

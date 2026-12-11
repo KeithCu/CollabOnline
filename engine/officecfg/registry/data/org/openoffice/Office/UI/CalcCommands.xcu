@@ -1373,6 +1373,11 @@
           <value>1</value>
         </prop>
       </node>
+      <node oor:name=".uno:CellImageToPicture" oor:op="replace">
+        <prop oor:name="Label" oor:type="xs:string">
+          <value xml:lang="en-US">Place Image over Cells</value>
+        </prop>
+      </node>
       <node oor:name=".uno:InsertSparkline" oor:op="replace">
         <prop oor:name="Label" oor:type="xs:string">
           <value xml:lang="en-US">Sparkline...</value>

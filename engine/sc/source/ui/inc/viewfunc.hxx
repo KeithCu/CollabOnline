@@ -192,6 +192,19 @@ public:
     bool            PasteMetaFile( const Point&, const GDIMetaFile& );
     bool            PasteGraphic( const Point& rPos, const Graphic& rGraphic,
                                     const OUString& rFile );
+    // Whether the cursor cell, or the merged range it is in, has an image formula result; never in
+    // a shared document, and on a protected sheet only if the cell, or the origin of the range, is
+    // editable apart from an array formula, as for Insert Image. A dirty cell is not calculated
+    // for this, while InsertCellImagePicture calculates it when Calc would calculate it, so
+    // InsertCellImagePicture may place nothing.
+    bool            HasCellImage() const;
+    // Place Image over Cells: inserts an unlinked picture of that image beside the cell, selected,
+    // as one undo step, kept on the draw page. As with Insert Image, it is not selected where the
+    // view locks the drawing layer, as on a protected sheet. The picture is anchored to the cell
+    // its corner starts in: the first visible cell after the image cell or merged range, or, when
+    // the picture would run past the end of the sheet and is moved back onto it, the cell its
+    // moved corner lands in. Returns whether a picture was placed.
+    bool            InsertCellImagePicture();
     bool            PasteBookmark( SotClipboardFormatId nFormatId,
                                 const cpo::uno::Reference< css::datatransfer::XTransferable >& rxTransferable,
                                 SCCOL nPosX, SCROW nPosY );
