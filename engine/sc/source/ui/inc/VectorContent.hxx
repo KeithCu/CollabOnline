@@ -186,6 +186,8 @@ private:
         sal_uInt64 mnHash = 0;
         /// The ids of the text styles that the content names.
         std::vector<sal_Int32> maTextStyles;
+        /// Checksums of graphics named by this entry.
+        std::vector<sal_Int64> maGraphics;
     };
 
     /// The far blocks whose text overflows into a block from one side, and the columns read to
@@ -315,6 +317,22 @@ private:
         tools::Rectangle maPaintedPlace;
     };
 
+    /// Serialized drawing object with its painted cell range, painted box, and graphic checksums.
+    struct ObjectContent
+    {
+        OString maContent;
+        ScRange maCells;
+        tools::Rectangle maPaintedPlace;
+        std::vector<sal_Int64> maGraphics;
+    };
+
+    /// Active text edits on a sheet and the graphic checksums they name.
+    struct TextEdits
+    {
+        OString maJson;
+        std::vector<sal_Int64> maGraphics;
+    };
+
     struct SheetState
     {
         /// The id of the part: the GUID of the sheet in the form the document writes it.
@@ -345,6 +363,8 @@ private:
         EntryState maSheet;
         /// The text edits as they were last pushed.
         OString maLastTextEdits;
+        /// Graphic checksums named by the last written text edits.
+        std::vector<sal_Int64> maTextEditGraphics;
         /// A text edit changed since the last push. The push goes out even when the edits read
         /// the same, because a client shows what it typed until the engine answers.
         bool mbTextEditChanged = false;
@@ -445,11 +465,11 @@ private:
     /// The cells a box in twips paints over, or the anchor cell alone for an empty box.
     static ScRange cellsOf(const ScDocument& rDocument, SCTAB nTab,
                            const tools::Rectangle& rBoxTwips, const ScAddress& rAnchor);
-    /// The JSON of the layers of one block part, with their paint range and text styles, and the
-    /// positions relative to the cells from the origin cell on. The JSON is empty when the layers
-    /// draw nothing.
+    /// Write rLayers from (nOriginColumn, nOriginRow) into rEntry as cell-relative JSON with its
+    /// hash, ink range, text styles, and graphics. Leaves rEntry empty when rLayers and
+    /// rReachingBlocks are both empty.
     void writeLayers(const CellPrimitiveLayers& rLayers, SCTAB nTab, SCCOL nOriginColumn,
-                     SCROW nOriginRow, OString& rContent, std::vector<sal_Int32>& rUsedTextStyles,
+                     SCROW nOriginRow, EntryState& rEntry,
                      const std::set<BlockKey>& rReachingBlocks = {});
     /** The blocks two or more blocks left of or above the given block that hold the first cell
         of a merged area reaching into it. The block of the first cell draws the whole area, and
@@ -478,20 +498,25 @@ private:
     void resolveBlock(SheetState& rState, const BlockKey& rKey, sal_uInt64 nRows = constAllRows);
     /// Drop the JSON of the blocks used longest ago, of any sheet, beyond the budget.
     void dropOldContent();
+    /// Make maResources let go of content graphics not named by any held block part, object, or
+    /// text edit on any sheet.
+    void dropUnnamedGraphics();
+    /// Replace rHeld with rNew and mark named graphics changed when they differ.
+    void takeGraphics(std::vector<sal_Int64>& rHeld, std::vector<sal_Int64>&& rNew);
     static sal_uInt64 contentHash(std::string_view rContent);
     /// Write the borders of the block, which name the far blocks drawing into it, and the rows
     /// in nRows.
     BlockContent writeBlockContent(const SheetState& rState, const BlockKey& rKey,
                                    sal_uInt64 nRows, const std::set<BlockKey>& rReachingBlocks);
     void resolveObjects(SheetState& rState);
-    /// Write the object from its anchor cell, and record the cells it paints over in rCells and
-    /// the box it paints from the start of that cell in rPaintedPlace.
-    OString writeObjectContent(SdrObject& rObject, const ScAddress& rAnchor, ScRange& rCells,
-                               tools::Rectangle& rPaintedPlace);
+    /// Write rObject relative to rAnchor, returning its painted cells, painted box relative to
+    /// rAnchor, and the graphics it names.
+    ObjectContent writeObjectContent(SdrObject& rObject, const ScAddress& rAnchor);
     /// Give a held block the version of a change to its objects, so it is sent again.
     static void bumpBlock(SheetState& rState, const BlockKey& rKey, sal_uInt64 nVersion);
     void resolveSheet(SheetState& rState);
-    OString writeTextEdits(SCTAB nTab);
+    /// Write active text edits on nTab and collect the graphics they name.
+    TextEdits writeTextEdits(SCTAB nTab);
     /// The shape whose text the view edits on the sheet, or nullptr.
     static const SdrObject* shapeTextEditOn(ScTabViewShell& rViewShell, SCTAB nTab);
     /// Whether a view edits the text of a shape on the sheet.
@@ -520,6 +545,13 @@ private:
     svx::vector::PartTable<tools::Guid, SheetState> maSheets;
     /// Counts the uses of the blocks of every sheet, so the ones used longest ago are known.
     sal_uInt64 mnUseCount = 0;
+    /// Graphic checksums named across all held sheets, as last collected by
+    /// dropUnnamedGraphics().
+    std::unordered_set<sal_Int64> maNamedGraphics;
+    /// Set when held content or a sheet was removed, or held content names other graphics, since
+    /// maNamedGraphics was collected. While this is false, maNamedGraphics holds every graphic
+    /// that held content names.
+    bool mbNamedGraphicsChanged = true;
     /// The most bytes of block JSON kept, constHeldContentBytes unless set otherwise.
     size_t mnHeldContentBudget = constHeldContentBytes;
     /// An answer or a push is being written from a sheet state.

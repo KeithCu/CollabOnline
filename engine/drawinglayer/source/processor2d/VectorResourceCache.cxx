@@ -487,7 +487,7 @@ void VectorResourceCache::keepScenePicture(const OString& rName, const std::stri
 
 const Graphic* VectorResourceCache::findGraphic(sal_Int64 nChecksum) const
 {
-    for (const auto* pGraphics : { &maBitmapCache, &maInteractionGraphics,
+    for (const auto* pGraphics : { &maBitmapCache, &maUnnamedGraphics, &maInteractionGraphics,
                                    &maEarlierInteractionGraphics })
         if (auto aIterator = pGraphics->find(nChecksum); aIterator != pGraphics->end())
             return &aIterator->second;
@@ -505,6 +505,18 @@ void VectorResourceCache::dropInteractionGraphics()
 {
     maInteractionGraphics.clear();
     maEarlierInteractionGraphics.clear();
+}
+
+void VectorResourceCache::keepNamedGraphics(const std::unordered_set<sal_Int64>& rNamed)
+{
+    maUnnamedGraphics.clear();
+    for (auto aIterator = maBitmapCache.begin(); aIterator != maBitmapCache.end();)
+    {
+        if (rNamed.contains(aIterator->first))
+            ++aIterator;
+        else
+            maUnnamedGraphics.insert(maBitmapCache.extract(aIterator++));
+    }
 }
 
 void VectorResourceCache::writeGraphic(tools::JsonWriter& rWriter, sal_Int64 nChecksum) const

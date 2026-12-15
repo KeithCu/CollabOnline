@@ -223,6 +223,8 @@ public:
     void setTextStyles(TextStyleTable* pTable) { mpTextStyles = pTable; }
     /// The ids of the styles that the portions written so far name.
     const std::set<sal_Int32>& getUsedTextStyles() const { return maUsedTextStyles; }
+    /// Get checksums of graphics named by primitives written up to now.
+    const std::set<sal_Int64>& getNamedGraphics() const { return maNamedGraphics; }
 
     /// Collect the graphics and fonts the primitives written from here on draw with into
     /// pUsage. nullptr stops collecting.
@@ -351,6 +353,7 @@ private:
     ExternalPrimitiveWriter maExternalPrimitiveWriter;
     TextStyleTable* mpTextStyles = nullptr;
     std::set<sal_Int32> maUsedTextStyles;
+    std::set<sal_Int64> maNamedGraphics;
     ResourceUsage* mpResourceUsage = nullptr;
     const std::map<sal_uInt64, sal_uInt64>* mpFontIds = nullptr;
     /// True when a portion names an equal string of an earlier portion by its number.

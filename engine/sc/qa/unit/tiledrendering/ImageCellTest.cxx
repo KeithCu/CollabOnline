@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -27,12 +28,16 @@
 #include <comphelper/scopeguard.hxx>
 #include <sfx2/kit/ParsedCommand.hxx>
 #include <svl/style.hxx>
+#include <svx/svdograf.hxx>
 #include <svx/svdpage.hxx>
+#include <svx/xbtmpit.hxx>
+#include <svx/xfillit0.hxx>
 #include <tools/color.hxx>
 #include <tools/json_writer.hxx>
 #include <tools/stream.hxx>
 #include <vcl/BitmapReadAccess.hxx>
 #include <vcl/BitmapWriteAccess.hxx>
+#include <vcl/GraphicObject.hxx>
 #include <vcl/bitmap.hxx>
 #include <vcl/filter/PDFiumLibrary.hxx>
 #include <vcl/gdimtf.hxx>
@@ -40,7 +45,6 @@
 #include <vcl/virdev.hxx>
 
 #include <attrib.hxx>
-#include <conditio.hxx>
 #include <docfunc.hxx>
 #include <docsh.hxx>
 #include <document.hxx>
@@ -125,6 +129,19 @@ void setTileCells(ScDocument& rDoc, SCCOL nLast)
         rDoc.SetColWidth(nCol, 0, kTileTwips);
     rDoc.SetRowHeightRange(0, nLast, 0, kTileTwips);
     rDoc.SetManualHeight(0, nLast, 0, true);
+}
+
+// Give the calculated formula cell at rPos a solid kImageColor image of nWidth x nHeight pixels.
+void setImageResult(ScDocument& rDoc, const ScAddress& rPos, tools::Long nWidth,
+                    tools::Long nHeight)
+{
+    Bitmap aBitmap(Size(nWidth, nHeight), vcl::PixelFormat::N24_BPP);
+    aBitmap.Erase(kImageColor);
+    ScFormulaCell* pCell = rDoc.GetFormulaCell(rPos);
+    CPPUNIT_ASSERT(pCell);
+    const formula::FormulaConstTokenRef xImage(new ScImageToken(Graphic(aBitmap)));
+    pCell->SetResultToken(xImage.get());
+    CPPUNIT_ASSERT(pCell->GetCellResultType() == formula::svImage);
 }
 
 // Put a calculated =1 formula at rPos and attach rGraphic as its image result.
@@ -225,12 +242,13 @@ bool isImageCell(ScDocument& rDoc, const ScAddress& rPos)
     return pCell && pCell->GetGraphic();
 }
 
-// Request vector primitives for the comma-separated block list svBlocks on sheet 0.
-boost::property_tree::ptree requestBlocks(ScModelObj& rModelObj, std::string_view svBlocks)
+// Request vector primitives for the comma-separated block list svBlocks on sheet nTab.
+boost::property_tree::ptree requestBlocks(ScModelObj& rModelObj, std::string_view svBlocks,
+                                          SCTAB nTab = 0)
 {
     tools::JsonWriter aWriter;
     const OString aCommand = OString::Concat(".uno:VectorPrimitives?partid=")
-                             + rModelObj.GetDocument()->GetTabGuid(0).getString()
+                             + rModelObj.GetDocument()->GetTabGuid(nTab).getString()
                              + "&mode=-1&blocks=" + svBlocks;
     rModelObj.getCommandValues(aWriter, KitParsedCommand::parse(aCommand));
     std::stringstream aStream(aWriter.finishAndGetAsStdString());
@@ -243,6 +261,47 @@ boost::property_tree::ptree requestBlocks(ScModelObj& rModelObj, std::string_vie
 boost::property_tree::ptree requestFirstBlock(ScModelObj& rModelObj)
 {
     return requestBlocks(rModelObj, "0:0");
+}
+
+// Test whether requesting rChecksum from the vector cache returns a graphic without an error.
+bool isGraphicHeld(ScModelObj& rModelObj, const std::string& rChecksum)
+{
+    const std::string aAnswer
+        = rModelObj.getVectorResource(".uno:VectorRenderingGraphics?checksum=" + rChecksum);
+    std::stringstream aHeaderStream(aAnswer.substr(0, aAnswer.find('\n')));
+    boost::property_tree::ptree aHeader;
+    boost::property_tree::read_json(aHeaderStream, aHeader);
+    const auto oError = aHeader.get_optional<std::string>("error");
+    if (!oError)
+        return true;
+    // A missing graphic reports "notfound", distinct from an encode error on a held graphic.
+    CPPUNIT_ASSERT_EQUAL(std::string("notfound"), *oError);
+    return false;
+}
+
+// Collect every "checksum" field in rTree, at any depth, into rChecksums.
+void collectChecksums(const boost::property_tree::ptree& rTree, std::set<std::string>& rChecksums)
+{
+    for (const auto& [rKey, rChild] : rTree)
+    {
+        if (rKey == "checksum")
+            rChecksums.insert(rChild.get_value<std::string>());
+        collectChecksums(rChild, rChecksums);
+    }
+}
+
+// Collect graphic checksums named by drawing objects in cell blocks of rResponse.
+std::set<std::string> drawingChecksums(const boost::property_tree::ptree& rResponse)
+{
+    std::set<std::string> aChecksums;
+    for (const auto& rObject : rResponse.get_child("objects"))
+    {
+        if (rObject.second.get<std::string>("kind") != "cells")
+            continue;
+        if (auto oDrawings = rObject.second.get_child_optional("objects"))
+            collectChecksums(*oDrawings, aChecksums);
+    }
+    return aChecksums;
 }
 
 // Collect all primitives from rLayer on nRow across every cell block in rResponse in paint order.
@@ -277,6 +336,67 @@ extrasGraphicsOfRow(const boost::property_tree::ptree& rResponse, int nRow)
             aGraphics.push_back(rPrimitive);
     }
     return aGraphics;
+}
+
+// Insert a second sheet with a 1x1 image in B2, request its first block, and return the cached
+// image checksum.
+std::string heldImageOfSecondSheet(ScModelObj& rModelObj, ScDocShell& rDocShell)
+{
+    CPPUNIT_ASSERT(rDocShell.GetDocFunc().InsertTable(1, u"Second"_ustr, false, true));
+    const ScAddress aSecondB2(1, 1, 1);
+    setImageCell(rDocShell.GetDocument(), aSecondB2);
+    const std::vector<boost::property_tree::ptree> aGraphics
+        = extrasGraphicsOfRow(requestBlocks(rModelObj, "0:0", 1), aSecondB2.Row());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aGraphics.size());
+    const std::string aImage = aGraphics[0].get<std::string>("checksum");
+    CPPUNIT_ASSERT(isGraphicHeld(rModelObj, aImage));
+    return aImage;
+}
+
+// Set B2 to a 1x1 through nLast x 1 image in turn, requesting the first block after each update,
+// and return the row-2 image checksums.
+std::vector<std::string> checksumsOfChangingB2(ScModelObj& rModelObj, ScDocShell& rDocShell,
+                                               tools::Long nLast)
+{
+    ScDocument& rDoc = rDocShell.GetDocument();
+    const ScAddress aB2(1, 1, 0);
+    std::vector<std::string> aChecksums;
+    for (tools::Long nWidth = 1; nWidth <= nLast; ++nWidth)
+    {
+        setImageCell(rDoc, aB2, nWidth, 1);
+        rDocShell.PostPaint(ScRange(aB2), PaintPartFlags::Grid, SC_PF_TESTMERGE);
+        const std::vector<boost::property_tree::ptree> aGraphics
+            = extrasGraphicsOfRow(requestFirstBlock(rModelObj), aB2.Row());
+        CPPUNIT_ASSERT_EQUAL(size_t(1), aGraphics.size());
+        aChecksums.push_back(aGraphics[0].get<std::string>("checksum"));
+    }
+    return aChecksums;
+}
+
+// Insert a 5x5 picture over A1 in block 0:0 in a color that no cell image uses.
+rtl::Reference<SdrGrafObj> insertPictureOverA1(ScDocument& rDoc, ScDocShell& rDocShell)
+{
+    rDoc.InitDrawLayer(&rDocShell);
+    ScDrawLayer* pDrawLayer = rDoc.GetDrawLayer();
+    CPPUNIT_ASSERT(pDrawLayer);
+    SdrPage* pPage = pDrawLayer->GetPage(0);
+    CPPUNIT_ASSERT(pPage);
+    Bitmap aBitmap(Size(5, 5), vcl::PixelFormat::N24_BPP);
+    aBitmap.Erase(COL_LIGHTBLUE);
+    rtl::Reference<SdrGrafObj> xPicture = new SdrGrafObj(
+        *pDrawLayer, Graphic(aBitmap), tools::Rectangle(Point(0, 0), Size(500, 500)));
+    pPage->InsertObject(xPicture.get());
+    return xPicture;
+}
+
+// Request the first block and return the cached graphic checksum of its single picture.
+std::string heldPictureChecksum(ScModelObj& rModelObj)
+{
+    const std::set<std::string> aPictureChecksums = drawingChecksums(requestFirstBlock(rModelObj));
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPictureChecksums.size());
+    const std::string aPicture = *aPictureChecksums.begin();
+    CPPUNIT_ASSERT(isGraphicHeld(rModelObj, aPicture));
+    return aPicture;
 }
 
 // Read a cell-relative [cell, offset] JSON pair.
@@ -494,6 +614,190 @@ CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testImageCellInVectorContent)
     boost::property_tree::read_json(aHeaderStream, aHeader);
     CPPUNIT_ASSERT_EQUAL(std::string("image/png"), aHeader.get<std::string>("mime"));
     CPPUNIT_ASSERT_EQUAL(std::string("\x89PNG"), aAnswer.substr(nHeaderEnd + 1, 4));
+}
+
+// Vector content letting go of unused images
+
+// A replaced cell image should stay available for one more request and drop on the next.
+// Restoring the dropped oldest image should cache it again.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testImageCellVectorContentLetsGoOfOldImages)
+{
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScDocument& rDoc = pViewData->GetDocument();
+
+    // Replace B2's image three times, requesting the first block after each change.
+    setTileCells(rDoc, 1);
+    const std::vector<std::string> aChecksums
+        = checksumsOfChangingB2(*pModelObj, *pViewData->GetDocShell(), 3);
+
+    CPPUNIT_ASSERT(aChecksums[0] != aChecksums[1]);
+    CPPUNIT_ASSERT(aChecksums[1] != aChecksums[2]);
+    CPPUNIT_ASSERT(aChecksums[0] != aChecksums[2]);
+
+    // The latest image and the previous one stay available, while the oldest is dropped.
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aChecksums[2]));
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aChecksums[1]));
+    CPPUNIT_ASSERT(!isGraphicHeld(*pModelObj, aChecksums[0]));
+
+    // Restore the first image in B2, as after an undo.
+    const ScAddress aB2(1, 1, 0);
+    setImageCell(rDoc, aB2);
+    pViewData->GetDocShell()->PostPaint(ScRange(aB2), PaintPartFlags::Grid, SC_PF_TESTMERGE);
+    const std::vector<boost::property_tree::ptree> aGraphics
+        = extrasGraphicsOfRow(requestFirstBlock(*pModelObj), aB2.Row());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aGraphics.size());
+    CPPUNIT_ASSERT_EQUAL(aChecksums[0], aGraphics[0].get<std::string>("checksum"));
+
+    // A follow-up request expires any unused images, confirming the restored one stays held.
+    requestFirstBlock(*pModelObj);
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aChecksums[0]));
+}
+
+// Deleting a picture should keep its image for the next request and drop it on the one after,
+// even when no new image is added.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testImageCellVectorContentLetsGoOfDeletedObjectImage)
+{
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScDocument& rDoc = pViewData->GetDocument();
+    setTileCells(rDoc, 1);
+
+    const rtl::Reference<SdrGrafObj> xPicture
+        = insertPictureOverA1(rDoc, *pViewData->GetDocShell());
+
+    const std::string aPicture = heldPictureChecksum(*pModelObj);
+
+    SdrPage* pPage = xPicture->getSdrPageFromSdrObject();
+    CPPUNIT_ASSERT(pPage);
+    pPage->RemoveObject(xPicture->GetOrdNum());
+
+    // The first request after deletion still holds the image.
+    CPPUNIT_ASSERT(drawingChecksums(requestFirstBlock(*pModelObj)).empty());
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aPicture));
+
+    // The next request drops it.
+    requestFirstBlock(*pModelObj);
+    CPPUNIT_ASSERT(!isGraphicHeld(*pModelObj, aPicture));
+}
+
+// Deleting a sheet should keep its cell images for the next request and drop them after.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testImageCellVectorContentLetsGoOfDeletedSheetImage)
+{
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    ScDocShell* pDocShell = dynamic_cast<ScDocShell*>(pModelObj->GetEmbeddedObject());
+    CPPUNIT_ASSERT(pDocShell);
+    const std::string aImage = heldImageOfSecondSheet(*pModelObj, *pDocShell);
+
+    CPPUNIT_ASSERT(pDocShell->GetDocFunc().DeleteTable(1, false));
+
+    // The first request on sheet 0 still holds the deleted sheet's image, and the next drops it.
+    requestFirstBlock(*pModelObj);
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aImage));
+    requestFirstBlock(*pModelObj);
+    CPPUNIT_ASSERT(!isGraphicHeld(*pModelObj, aImage));
+}
+
+// Vector content keeping still-named images
+
+// Updating cell images and pushing deltas should keep the image of an unchanged picture on
+// the sheet.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testImageCellVectorContentKeepsObjectImage)
+{
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScDocument& rDoc = pViewData->GetDocument();
+    setTileCells(rDoc, 1);
+
+    insertPictureOverA1(rDoc, *pViewData->GetDocShell());
+    const ScAddress aB2(1, 1, 0);
+    setImageCell(rDoc, aB2);
+
+    const std::string aPicture = heldPictureChecksum(*pModelObj);
+
+    // Replace B2's image twice and push each delta while the picture stays unchanged.
+    const OString aPartId = rDoc.GetTabGuid(0).getString();
+    for (tools::Long nWidth = 2; nWidth <= 3; ++nWidth)
+    {
+        setImageCell(rDoc, aB2, nWidth, 1);
+        pViewData->GetDocShell()->PostPaint(ScRange(aB2), PaintPartFlags::Grid, SC_PF_TESTMERGE);
+        tools::JsonWriter aPushWriter;
+        pModelObj->pushVectorPrimitivesDelta(aPushWriter, aPartId,
+                                             sc::VectorContent::constCellPositionsMode);
+        CPPUNIT_ASSERT(aPushWriter.finishAndGetAsOString() != tools::JsonWriter::EMPTY_DOCUMENT);
+    }
+
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aPicture));
+}
+
+// A bitmap fill used by a shape preview should stay cached across block requests even though
+// no cell or placed shape uses it.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testImageCellVectorContentKeepsShapeGhostImage)
+{
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScDocument& rDoc = pViewData->GetDocument();
+
+    // Request the drag preview for a rectangle shape.
+    const auto ghostOfRectangle = [pModelObj]()
+    {
+        tools::JsonWriter aWriter;
+        pModelObj->getCommandValues(
+            aWriter, KitParsedCommand::parse(".uno:ShapeGhost?Shape=BasicShapes.rectangle"));
+        std::stringstream aStream(aWriter.finishAndGetAsStdString());
+        boost::property_tree::ptree aTree;
+        boost::property_tree::read_json(aStream, aTree);
+        return aTree;
+    };
+
+    // Request one preview to initialize the default style, then give it a 4x4 bitmap fill.
+    ghostOfRectangle();
+    ScDrawLayer* pDrawLayer = rDoc.GetDrawLayer();
+    CPPUNIT_ASSERT(pDrawLayer);
+    SfxStyleSheet* pStyle = pDrawLayer->GetDefaultStyleSheet();
+    CPPUNIT_ASSERT(pStyle);
+    Bitmap aBitmap(Size(4, 4), vcl::PixelFormat::N24_BPP);
+    aBitmap.Erase(kImageColor);
+    pStyle->GetItemSet().Put(XFillStyleItem(css::drawing::FillStyle_BITMAP));
+    pStyle->GetItemSet().Put(XFillBitmapItem(OUString(), GraphicObject(Graphic(aBitmap))));
+
+    std::set<std::string> aChecksums;
+    collectChecksums(ghostOfRectangle().get_child("commandValues.objects"), aChecksums);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aChecksums.size());
+    const std::string aImage = *aChecksums.begin();
+
+    // Request the first block twice to expire any unused content images.
+    requestFirstBlock(*pModelObj);
+    requestFirstBlock(*pModelObj);
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aImage));
+}
+
+// Replacing images on the first sheet should keep an image that only the second sheet displays.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testImageCellVectorContentKeepsImageOfOtherSheet)
+{
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    ScDocShell* pDocShell = dynamic_cast<ScDocShell*>(pModelObj->GetEmbeddedObject());
+    CPPUNIT_ASSERT(pDocShell);
+    ScDocument& rDoc = pDocShell->GetDocument();
+
+    // Calculate B2 on sheet 0 before attaching the second sheet's image to avoid replacing it.
+    const ScAddress aB2(1, 1, 0);
+    rDoc.SetString(aB2, u"=1"_ustr);
+    rDoc.CalcAll();
+    const std::string aImage = heldImageOfSecondSheet(*pModelObj, *pDocShell);
+
+    // Replace B2's image twice on sheet 0 and request its first block after each change.
+    for (tools::Long nWidth = 2; nWidth <= 3; ++nWidth)
+    {
+        setImageResult(rDoc, aB2, nWidth, 1);
+        pDocShell->PostPaint(ScRange(aB2), PaintPartFlags::Grid, SC_PF_TESTMERGE);
+        requestFirstBlock(*pModelObj);
+    }
+    CPPUNIT_ASSERT(isGraphicHeld(*pModelObj, aImage));
 }
 
 // Error cases: stale merged origin

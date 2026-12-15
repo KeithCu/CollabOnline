@@ -1392,7 +1392,11 @@ commandvalues command=<UNOCommand>[?param1=value1&param2=value2...]
         image/webp. The JSON fills the first line, and the image file
         follows the newline. When there is no image, the JSON has
         "error":"notfound" or "error":"conversionfailed" instead of "mime",
-        and nothing follows the newline.
+        and nothing follows the newline. Calc lets go of an image that no
+        content it holds names, so "notfound" can also answer an image that
+        earlier content named; Calc holds it again once content it writes
+        names it, and the client asks for it again only when content
+        arriving for a block, object or text edit names it.
 
     .uno:VectorRenderingFont?id=<fontId>
         Requests the font file that text portions name by <fontId>, the

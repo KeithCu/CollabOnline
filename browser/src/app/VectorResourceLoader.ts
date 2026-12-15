@@ -117,7 +117,7 @@ class VectorResourceLoader {
 	}
 
 	/// Decode and keep a fetched image. Data that is missing or does not decode marks the
-	/// checksum as unavailable, so it is not asked for again.
+	/// checksum as unavailable; see _imageUnavailable.
 	handleImage(values: cool.VectorRenderingGraphicsResponse): void {
 		window.app.console.log(
 			'vectorrenderinggraphics pulled payload: ' +
@@ -135,6 +135,7 @@ class VectorResourceLoader {
 			this._imageUnavailable(
 				values.checksum,
 				'the engine reported: ' + (values.error || 'no image data'),
+				/*engineLetGo=*/ values.error === 'notfound',
 			);
 			return;
 		}
@@ -218,15 +219,20 @@ class VectorResourceLoader {
 		return face;
 	}
 
-	/// Record a checksum no usable image could be obtained for, and log the reason.
-	private _imageUnavailable(checksum: number, reason: string): void {
+	/// Record a checksum no usable image could be obtained for, and log the reason. engineLetGo:
+	/// the engine answered notfound; see VectorResourceTracker.setUnavailable.
+	private _imageUnavailable(
+		checksum: number,
+		reason: string,
+		engineLetGo = false,
+	): void {
 		window.app.console.warn(
 			'VectorRenderingGraphics: bitmap ' +
 				String(checksum) +
 				' is unavailable: ' +
 				reason,
 		);
-		this.images.setUnavailable(checksum);
+		this.images.setUnavailable(checksum, /*askAgainWhenNamed=*/ engineLetGo);
 		this._imageSettled?.(checksum);
 	}
 }

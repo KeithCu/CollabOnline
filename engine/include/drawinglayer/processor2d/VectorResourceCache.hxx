@@ -28,6 +28,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,10 @@ struct FontSubset
     A primitive names a graphic by its checksum and a font by the hash of the font file. The client
     asks for the bytes separately, so each one is held from the time a primitive names it. Versions
     start at zero in every document, so a client compares versions only within one epoch.
+
+    Graphics stay cached until keepNamedGraphics() omits them and remain available until the next
+    call. Ghost-frame and preview graphics remain available across the last two frames. Fonts stay
+    cached until the document closes.
  */
 class DRAWINGLAYER_DLLPUBLIC VectorResourceCache
 {
@@ -107,13 +112,18 @@ public:
 
     std::unordered_map<sal_Int64, Graphic>& getBitmapCache() { return maBitmapCache; }
 
-    /// Takes rGraphics, the graphics a new ghost frame of the running interaction drew, in the
-    /// place of those of the frame before last: they are held apart from the other graphics, so a
-    /// drag leaves none behind.
+    /// Store rGraphics for an interaction ghost frame or standalone shape preview, replacing the
+    /// frame before last. Kept separate from content graphics to avoid leaking drag frames.
     void keepInteractionGraphics(std::unordered_map<sal_Int64, Graphic>&& rGraphics);
 
     /// Forgets the graphics of the ghost frames, as the interaction ended.
     void dropInteractionGraphics();
+
+    /// Move content graphics missing from rNamed to maUnnamedGraphics and drop the previous set.
+    /// The window for in-flight fetches is one call for the whole document, not a time span or one
+    /// call per client.
+    void keepNamedGraphics(const std::unordered_set<sal_Int64>& rNamed);
+
     std::unordered_map<sal_uInt64, BinaryDataContainer>& getFontCache() { return maFontCache; }
     std::unordered_map<OUString, Primitive2dJsonProcessor::ResolvedFace>& getFaceByKey()
     {
@@ -170,10 +180,12 @@ public:
     void renewEpoch();
 
 private:
-    /// the graphic with nChecksum, among the others or of a ghost frame, or nullptr
+    /// Find nChecksum in cached, recently dropped, or ghost-frame graphics, or return nullptr.
     const Graphic* findGraphic(sal_Int64 nChecksum) const;
 
     std::unordered_map<sal_Int64, Graphic> maBitmapCache;
+    /// Content graphics dropped by the last keepNamedGraphics() call, kept for in-flight fetches.
+    std::unordered_map<sal_Int64, Graphic> maUnnamedGraphics;
     /// the graphics of the newest ghost frame of the running interaction, and of the frame before,
     /// which a client may still be fetching
     std::unordered_map<sal_Int64, Graphic> maInteractionGraphics;

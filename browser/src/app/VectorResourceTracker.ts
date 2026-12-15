@@ -24,6 +24,8 @@ class VectorResourceTracker<K, V> {
 		expired: (requests) => this._requestAgain(requests),
 	});
 	private _unavailable: Set<K> = new Set();
+	// The unavailable ids setUnavailable marked askAgainWhenNamed.
+	private _askAgainWhenNamed: Set<K> = new Set();
 	private _idToParts: Map<K, Set<cool.VectorPartGuid>> = new Map();
 
 	// Builds the outgoing request message for an id.
@@ -74,7 +76,8 @@ class VectorResourceTracker<K, V> {
 
 	/// Make the ids all that the part uses. The part lets go of the ids it no longer uses, and
 	/// with dropUnused a value that nothing uses any more goes. An id the part uses before and
-	/// after keeps its value.
+	/// after keeps its value. An id in ids that setUnavailable marked askAgainWhenNamed is no
+	/// longer unavailable; any other unavailable id stays so.
 	replacePart(
 		partId: cool.VectorPartGuid,
 		ids: Set<K>,
@@ -85,6 +88,8 @@ class VectorResourceTracker<K, V> {
 			this._idToParts.delete(id);
 			if (dropUnused) this._cache.delete(id);
 		}
+		for (const id of ids)
+			if (this._askAgainWhenNamed.delete(id)) this._unavailable.delete(id);
 		this.indexForPart(partId, ids);
 	}
 
@@ -123,13 +128,19 @@ class VectorResourceTracker<K, V> {
 	/// Store a loaded value, which answers the request for the id.
 	setLoaded(id: K, value: V): void {
 		this._cache.set(id, value);
+		this._unavailable.delete(id);
+		this._askAgainWhenNamed.delete(id);
 		this._requests.answered(id);
 	}
 
-	/// Record an id no usable data could be obtained for, so it is not
-	/// requested again.
-	setUnavailable(id: K): void {
+	/// Record an id no usable data could be obtained for, so it is not requested again. With
+	/// askAgainWhenNamed, as for an id the engine let go of, it is no longer unavailable once
+	/// replacePart names it or once setLoaded stores a value for it; new content that names it
+	/// comes from an engine that holds it again, so requestMissing then asks for it.
+	setUnavailable(id: K, askAgainWhenNamed = false): void {
 		this._unavailable.add(id);
+		if (askAgainWhenNamed) this._askAgainWhenNamed.add(id);
+		else this._askAgainWhenNamed.delete(id);
 		this._requests.answered(id);
 	}
 
@@ -149,6 +160,8 @@ class VectorResourceTracker<K, V> {
 		this._cache.clear();
 		this._requests.forgetAll();
 		this._unavailable.clear();
+		// The tracker outlives a clear, so a mark of an id nothing names again would stay.
+		this._askAgainWhenNamed.clear();
 		this._idToParts.clear();
 	}
 }

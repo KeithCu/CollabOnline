@@ -109,6 +109,20 @@ bool isBuiltRow(sal_uInt64 nRows, size_t nIndex) { return (nRows >> nIndex) & 1;
 
 OString colorToHex(const Color& rColor) { return "#" + rColor.AsRGBHexString().toUtf8(); }
 
+// Collect graphic checksums named by rProcessor in sorted order.
+std::vector<sal_Int64> namedGraphicsOf(const Primitive2dJsonProcessor& rProcessor)
+{
+    const std::set<sal_Int64>& rNamed = rProcessor.getNamedGraphics();
+    return std::vector<sal_Int64>(rNamed.begin(), rNamed.end());
+}
+
+// Add graphic checksums named by rProcessor to rNamed.
+void appendNamedGraphics(const Primitive2dJsonProcessor& rProcessor, std::set<sal_Int64>& rNamed)
+{
+    const std::set<sal_Int64>& rGraphics = rProcessor.getNamedGraphics();
+    rNamed.insert(rGraphics.begin(), rGraphics.end());
+}
+
 std::string_view horizontalName(SvxCellHorJustify eHorizontal)
 {
     switch (eHorizontal)
@@ -615,12 +629,13 @@ ScRange VectorContent::cellsOf(const ScDocument& rDocument, SCTAB nTab,
 }
 
 void VectorContent::writeLayers(const CellPrimitiveLayers& rLayers, SCTAB nTab,
-                                SCCOL nOriginColumn, SCROW nOriginRow, OString& rContent,
-                                std::vector<sal_Int32>& rUsedTextStyles,
+                                SCCOL nOriginColumn, SCROW nOriginRow, EntryState& rEntry,
                                 const std::set<BlockKey>& rReachingBlocks)
 {
-    rContent = OString();
-    rUsedTextStyles.clear();
+    rEntry.maContent = OString();
+    rEntry.mnHash = 0;
+    rEntry.maTextStyles.clear();
+    rEntry.maGraphics.clear();
     if (rLayers.isEmpty() && rReachingBlocks.empty())
         return;
 
@@ -665,9 +680,11 @@ void VectorContent::writeLayers(const CellPrimitiveLayers& rLayers, SCTAB nTab,
             aWriter.putSimpleValue(nBlockColumn);
         }
     }
-    rContent = aWriter.finishAndGetAsOString();
+    rEntry.maContent = aWriter.finishAndGetAsOString();
+    rEntry.mnHash = contentHash(rEntry.maContent);
     const std::set<sal_Int32>& rUsed = aProcessor.getUsedTextStyles();
-    rUsedTextStyles.assign(rUsed.begin(), rUsed.end());
+    rEntry.maTextStyles.assign(rUsed.begin(), rUsed.end());
+    rEntry.maGraphics = namedGraphicsOf(aProcessor);
 }
 
 VectorContent::VectorContent(ScDocShell& rDocShell)
@@ -724,6 +741,7 @@ void VectorContent::forgetSheet(std::string_view rPartId)
     maSheets.forget(aGuid);
     maSheetListeners.erase(aGuid);
     maChangedSheets.erase(aGuid);
+    mbNamedGraphicsChanged = true;
 }
 
 void VectorContent::writeRequestedSheet(tools::JsonWriter& rWriter,
@@ -913,7 +931,9 @@ void VectorContent::writeVectorPrimitives(tools::JsonWriter& rWriter, SheetState
             rState.mbObjectsDirty = true;
         resolveObjects(rState);
         resolveSheet(rState);
-        aTextEdits = writeTextEdits(nTab);
+        TextEdits aWrittenEdits = writeTextEdits(nTab);
+        aTextEdits = std::move(aWrittenEdits.maJson);
+        takeGraphics(rState.maTextEditGraphics, std::move(aWrittenEdits.maGraphics));
 
         // A push carries the blocks changed since the last one from their content, which a block
         // built by a request in between may have dropped since.
@@ -1080,7 +1100,10 @@ void VectorContent::writeVectorPrimitives(tools::JsonWriter& rWriter, SheetState
     };
 
     if (svx::vector::writePart(rWriter, rState.maVersions, nSinceVersion, bPush, aCallbacks))
+    {
         dropOldContent();
+        dropUnnamedGraphics();
+    }
 }
 
 void VectorContent::writeBlockEntry(tools::JsonWriter& rWriter, const SheetState& rState,
@@ -1165,10 +1188,14 @@ void VectorContent::writeBlockEntry(tools::JsonWriter& rWriter, const SheetState
 void VectorContent::writeObjectOnNoSheet(tools::JsonWriter& rWriter, SCTAB nTab,
                                          SdrObject& rObject)
 {
+    // Store preview graphics as interaction graphics because no sheet state tracks them.
+    // They stay available across this preview and the next.
+    std::unordered_map<sal_Int64, Graphic> aGraphics;
     auto aEntry = rWriter.startStruct();
     Primitive2dJsonProcessor aProcessor(rWriter);
     aProcessor.setScaleFactor(constTwipsPerMm100);
     maResources.attachTo(aProcessor);
+    aProcessor.setBitmapCache(aGraphics);
 
     geometry::ViewInformation2D aViewInformation;
     ScDrawLayer* pDrawLayer = mrDocShell.GetDocument().GetDrawLayer();
@@ -1184,6 +1211,7 @@ void VectorContent::writeObjectOnNoSheet(tools::JsonWriter& rWriter, SCTAB nTab,
     rWriter.put("name", aContent.maName);
     rWriter.put("parent", sal_Int64(0));
     svx::vector::writeEntryGeometry(rWriter, aContent, aProcessor);
+    maResources.keepInteractionGraphics(std::move(aGraphics));
 }
 
 void VectorContent::writeObjectEntry(tools::JsonWriter& rWriter, sal_uInt64 nId,
@@ -1493,6 +1521,44 @@ void VectorContent::dropOldContent()
     }
 }
 
+void VectorContent::dropUnnamedGraphics()
+{
+    // Skip walking sheets when the bitmap cache is empty, but still clear unnamed graphics.
+    if (maResources.getBitmapCache().empty())
+    {
+        maResources.keepNamedGraphics({});
+        return;
+    }
+    if (mbNamedGraphicsChanged)
+    {
+        maNamedGraphics.clear();
+        const auto addNamed = [this](const std::vector<sal_Int64>& rGraphics)
+        { maNamedGraphics.insert(rGraphics.begin(), rGraphics.end()); };
+        for (const auto& rSheet : maSheets)
+        {
+            const SheetState& rState = rSheet.second;
+            for (const auto& [rKey, rBlock] : rState.maBlocks)
+            {
+                addNamed(rBlock.maBorders.maGraphics);
+                for (const EntryState& rRow : rBlock.maRows)
+                    addNamed(rRow.maGraphics);
+            }
+            for (const auto& [nId, rObject] : rState.maObjects)
+                addNamed(rObject.maEntry.maGraphics);
+            addNamed(rState.maTextEditGraphics);
+        }
+        mbNamedGraphicsChanged = false;
+    }
+    maResources.keepNamedGraphics(maNamedGraphics);
+}
+
+void VectorContent::takeGraphics(std::vector<sal_Int64>& rHeld, std::vector<sal_Int64>&& rNew)
+{
+    if (rHeld != rNew)
+        mbNamedGraphicsChanged = true;
+    rHeld = std::move(rNew);
+}
+
 void VectorContent::resolveBlock(SheetState& rState, const BlockKey& rKey, sal_uInt64 nRows)
 {
     auto aIterator = rState.maBlocks.find(rKey);
@@ -1560,11 +1626,12 @@ void VectorContent::resolveBlock(SheetState& rState, const BlockKey& rKey, sal_u
     // The built parts take their content, with the versions they had, and the block holds the
     // content of every part compressed again.
     aParts.resize(aContent.maRows.size() + 1);
-    auto takeContent = [&aParts](size_t nPart, EntryState& rPart, EntryState& rNew)
+    auto takeContent = [this, &aParts](size_t nPart, EntryState& rPart, EntryState& rNew)
     {
         aParts[nPart] = std::move(rNew.maContent);
         rPart.mnHash = rNew.mnHash;
         rPart.maTextStyles = std::move(rNew.maTextStyles);
+        takeGraphics(rPart.maGraphics, std::move(rNew.maGraphics));
     };
     for (size_t nIndex = 0; nIndex < aContent.maRows.size(); ++nIndex)
     {
@@ -1644,18 +1711,13 @@ VectorContent::writeBlockContent(const SheetState& rState, const BlockKey& rKey,
     // Positions relative to the cells start from the first cell of the block.
     // The whole block part names the far blocks that draw into the block, because it is built
     // for every row of the block at each write.
-    writeLayers(aRows.maRange, nTab, nStartColumn, nStartRow, aContent.maBorders.maContent,
-                aContent.maBorders.maTextStyles, rReachingBlocks);
-    aContent.maBorders.mnHash = contentHash(aContent.maBorders.maContent);
+    writeLayers(aRows.maRange, nTab, nStartColumn, nStartRow, aContent.maBorders, rReachingBlocks);
     aContent.maRows.resize(aRows.maRows.size());
     for (size_t nIndex = 0; nIndex < aContent.maRows.size(); ++nIndex)
     {
         if (!isBuiltRow(nRows, nIndex))
             continue;
-        EntryState& rRow = aContent.maRows[nIndex];
-        writeLayers(aRows.maRows[nIndex], nTab, nStartColumn, nStartRow, rRow.maContent,
-                    rRow.maTextStyles);
-        rRow.mnHash = contentHash(rRow.maContent);
+        writeLayers(aRows.maRows[nIndex], nTab, nStartColumn, nStartRow, aContent.maRows[nIndex]);
     }
     return aContent;
 }
@@ -1902,12 +1964,10 @@ void VectorContent::resolveObjects(SheetState& rState)
 
     struct Written
     {
-        OString maContent;
+        ObjectContent maObject;
         ScAddress maAnchor;
         BlockKey maBlock;
-        ScRange maCells;
         tools::Rectangle maPlace;
-        tools::Rectangle maPaintedPlace;
     };
     std::vector<sal_uInt64> aOrder;
     std::unordered_map<sal_uInt64, Written> aContents;
@@ -1959,17 +2019,16 @@ void VectorContent::resolveObjects(SheetState& rState)
                         aPainted.Move(aTwipsStart.X(), aTwipsStart.Y());
                         aCells = cellsOf(rDocument, nTab, aPainted, aAnchor);
                     }
-                    aContents.emplace(nId, Written{ aHeld->second.maEntry.maContent, aAnchor,
-                                                    aBlock, aCells, aPlace,
-                                                    aHeld->second.maPaintedPlace });
+                    aContents.emplace(
+                        nId, Written{ ObjectContent{ aHeld->second.maEntry.maContent, aCells,
+                                                     aHeld->second.maPaintedPlace,
+                                                     aHeld->second.maEntry.maGraphics },
+                                      aAnchor, aBlock, aPlace });
                 }
                 else
                 {
-                    ScRange aCells;
-                    tools::Rectangle aPaintedPlace;
-                    OString aContent = writeObjectContent(*pObject, aAnchor, aCells, aPaintedPlace);
-                    aContents.emplace(nId, Written{ std::move(aContent), aAnchor, aBlock, aCells,
-                                                    aPlace, aPaintedPlace });
+                    aContents.emplace(nId, Written{ writeObjectContent(*pObject, aAnchor), aAnchor,
+                                                    aBlock, aPlace });
                 }
 
                 if (auto* pOle = dynamic_cast<SdrOle2Obj*>(pObject); pOle && pOle->IsChart())
@@ -1993,13 +2052,13 @@ void VectorContent::resolveObjects(SheetState& rState)
         rState.maRemovedObjects.erase({ rWritten.maBlock, nId });
         auto aIterator = rState.maObjects.find(nId);
         if (aIterator != rState.maObjects.end()
-            && aIterator->second.maEntry.maContent == rWritten.maContent
+            && aIterator->second.maEntry.maContent == rWritten.maObject.maContent
             && aIterator->second.maBlock == rWritten.maBlock)
         {
             // The cells painted over follow the row and column sizes, without a new version.
-            aIterator->second.maCells = rWritten.maCells;
+            aIterator->second.maCells = rWritten.maObject.maCells;
             aIterator->second.maPlace = rWritten.maPlace;
-            aIterator->second.maPaintedPlace = rWritten.maPaintedPlace;
+            aIterator->second.maPaintedPlace = rWritten.maObject.maPaintedPlace;
             continue;
         }
         const sal_uInt64 nVersion = rState.maVersions.countUp();
@@ -2010,13 +2069,14 @@ void VectorContent::resolveObjects(SheetState& rState)
             bumpBlock(rState, aIterator->second.maBlock, nVersion);
         }
         ObjectState& rObject = rState.maObjects[nId];
-        rObject.maEntry.maContent = std::move(rWritten.maContent);
+        rObject.maEntry.maContent = std::move(rWritten.maObject.maContent);
+        takeGraphics(rObject.maEntry.maGraphics, std::move(rWritten.maObject.maGraphics));
         rObject.maEntry.mnVersion = nVersion;
         rObject.maAnchor = rWritten.maAnchor;
         rObject.maBlock = rWritten.maBlock;
-        rObject.maCells = rWritten.maCells;
+        rObject.maCells = rWritten.maObject.maCells;
         rObject.maPlace = rWritten.maPlace;
-        rObject.maPaintedPlace = rWritten.maPaintedPlace;
+        rObject.maPaintedPlace = rWritten.maObject.maPaintedPlace;
         bumpBlock(rState, rWritten.maBlock, nVersion);
     }
 
@@ -2028,6 +2088,7 @@ void VectorContent::resolveObjects(SheetState& rState)
             rState.maRemovedObjects[{ aIterator->second.maBlock, aIterator->first }] = nVersion;
             bumpBlock(rState, aIterator->second.maBlock, nVersion);
             aIterator = rState.maObjects.erase(aIterator);
+            mbNamedGraphicsChanged = true;
         }
         else
             ++aIterator;
@@ -2085,8 +2146,8 @@ void VectorContent::bumpBlock(SheetState& rState, const BlockKey& rKey, sal_uInt
         aIterator->second.mnVersion = std::max(aIterator->second.mnVersion, nVersion);
 }
 
-OString VectorContent::writeObjectContent(SdrObject& rObject, const ScAddress& rAnchor,
-                                          ScRange& rCells, tools::Rectangle& rPaintedPlace)
+VectorContent::ObjectContent VectorContent::writeObjectContent(SdrObject& rObject,
+                                                               const ScAddress& rAnchor)
 {
     tools::JsonWriter aWriter;
     Primitive2dJsonProcessor aProcessor(aWriter);
@@ -2111,10 +2172,11 @@ OString VectorContent::writeObjectContent(SdrObject& rObject, const ScAddress& r
     // that changes size above or left of the object leaves the content as it is.
     const ScDocument& rDocument = mrDocShell.GetDocument();
     const SCTAB nTab = rAnchor.Tab();
-    rCells = cellsOf(rDocument, nTab, aContent.maPaintedBox, rAnchor);
+    ObjectContent aResult;
+    aResult.maCells = cellsOf(rDocument, nTab, aContent.maPaintedBox, rAnchor);
     const Point aAnchorTwips = cellStartTwips(rDocument, nTab, rAnchor);
     moveContent(aContent, Point(-aAnchorTwips.X(), -aAnchorTwips.Y()));
-    rPaintedPlace = aContent.maPaintedBox;
+    aResult.maPaintedPlace = aContent.maPaintedBox;
 
     aWriter.put("layer", layerName(rObject.GetLayer()));
     aWriter.put("anchorColumn", sal_Int32(rAnchor.Col()));
@@ -2126,7 +2188,9 @@ OString VectorContent::writeObjectContent(SdrObject& rObject, const ScAddress& r
     if (aContent.mbTextEdit)
         aWriter.put("textEdit", true);
     svx::vector::writeEntryGeometry(aWriter, aContent, aProcessor);
-    return aWriter.finishAndGetAsOString();
+    aResult.maGraphics = namedGraphicsOf(aProcessor);
+    aResult.maContent = aWriter.finishAndGetAsOString();
+    return aResult;
 }
 
 void VectorContent::resolveSheet(SheetState& rState)
@@ -2380,8 +2444,10 @@ primitive2d::Primitive2DContainer inPlaceContentOf(ScDocShell& rDocShell, Size& 
         basegfx::utils::createTranslateB2DHomMatrix(-fShiftX, -fShiftY), std::move(aContent)) };
 }
 
-OString VectorContent::writeTextEdits(SCTAB nTab)
+VectorContent::TextEdits VectorContent::writeTextEdits(SCTAB nTab)
 {
+    // Collect unique graphic checksums named across all view edits in sorted order.
+    std::set<sal_Int64> aNamed;
     tools::JsonWriter aWriter;
     {
         auto aArray = aWriter.startArray("edits");
@@ -2407,6 +2473,7 @@ OString VectorContent::writeTextEdits(SCTAB nTab)
                     svx::vector::textEditContentOf(*pTabViewShell->GetScDrawView(),
                                                    drawinglayer::geometry::ViewInformation2D()),
                     aProcessor);
+                appendNamedGraphics(aProcessor, aNamed);
                 continue;
             }
 
@@ -2429,15 +2496,16 @@ OString VectorContent::writeTextEdits(SCTAB nTab)
             maResources.attachTo(aProcessor);
             auto aPrimitives = aWriter.startArray("primitives");
             aProcessor.decomposeAndWrite(aPlaced);
+            appendNamedGraphics(aProcessor, aNamed);
         }
     }
     const OString aDocument = aWriter.finishAndGetAsOString();
     // The array alone travels, as the value of "textEdits".
     const sal_Int32 nStart = aDocument.indexOf('[');
     const sal_Int32 nEnd = aDocument.lastIndexOf(']');
-    if (nStart < 0 || nEnd < nStart)
-        return "[]"_ostr;
-    return aDocument.copy(nStart, nEnd - nStart + 1);
+    OString aJson = nStart >= 0 && nEnd >= nStart ? aDocument.copy(nStart, nEnd - nStart + 1)
+                                                  : "[]"_ostr;
+    return { std::move(aJson), std::vector<sal_Int64>(aNamed.begin(), aNamed.end()) };
 }
 
 VectorContent::SheetState* VectorContent::stateOf(SCTAB nTab)
@@ -2677,6 +2745,7 @@ void VectorContent::sheetListChanged()
     {
         maChangedSheets.erase(rGuid);
         maSheets.forget(rGuid);
+        mbNamedGraphicsChanged = true;
     }
 
     // The area of a listener stays at the index it was made for when its sheet moves, so every

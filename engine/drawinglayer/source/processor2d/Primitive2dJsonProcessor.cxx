@@ -444,6 +444,7 @@ void Primitive2dJsonProcessor::writeGraphicData(const Graphic& rGraphic,
 {
     sal_Int64 nChecksum = static_cast<sal_Int64>(rGraphic.GetChecksum());
     mrWriter.put("checksum", nChecksum);
+    maNamedGraphics.insert(nChecksum);
     collectDrawnSize(nChecksum, rImageTransform, bTurned);
 
     if (mpBitmapCache)
@@ -466,6 +467,7 @@ void Primitive2dJsonProcessor::writeBitmapData(const Bitmap& rBitmap,
 
     sal_Int64 nChecksum = static_cast<sal_Int64>(rBitmap.GetChecksum());
     mrWriter.put("checksum", nChecksum);
+    maNamedGraphics.insert(nChecksum);
     collectDrawnSize(nChecksum, rImageTransform, /*bTurned*/ false);
     mpBitmapCache->emplace(nChecksum, Graphic(rBitmap));
 }
