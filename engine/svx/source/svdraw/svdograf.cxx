@@ -216,6 +216,11 @@ void SdrGrafObj::onGraphicChanged()
     OUString aTitle = pResult->getTitle();
     OUString aDesc = pResult->getDesc();
 
+    // The constructors call this while nothing refers to the object yet. Each setter marks the
+    // object changed, which hands it to the draw outliner, and the outliner takes and drops a
+    // temporary reference to it; the count stays above zero for that.
+    osl_atomic_increment(&m_refCount);
+
     if(!aName.isEmpty())
     {
         SetName(aName);
@@ -230,6 +235,8 @@ void SdrGrafObj::onGraphicChanged()
     {
         SetDescription(aDesc);
     }
+
+    osl_atomic_decrement(&m_refCount);
 }
 
 SdrGrafObj::SdrGrafObj(SdrModel& rSdrModel)

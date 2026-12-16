@@ -20,6 +20,7 @@
 #include <drawinglayer/processor2d/objectinfoextractor2d.hxx>
 #include <drawinglayer/primitive2d/drawinglayer_primitivetypes2d.hxx>
 #include <drawinglayer/primitive2d/objectinfoprimitive2d.hxx>
+#include <drawinglayer/primitive2d/transformprimitive2d.hxx>
 
 namespace drawinglayer::processor2d
 {
@@ -33,6 +34,16 @@ namespace drawinglayer::processor2d
                 case PRIMITIVE2D_ID_OBJECTINFOPRIMITIVE2D :
                 {
                     mpFound = dynamic_cast< const primitive2d::ObjectInfoPrimitive2D* >(&rCandidate);
+                    break;
+                }
+                case PRIMITIVE2D_ID_TRANSFORMPRIMITIVE2D :
+                {
+                    // not a GroupPrimitive2D, but it shows its children: an SVG's content, with
+                    // the ObjectInfoPrimitive2D of its title and description, is below the
+                    // transformation that maps its viewBox
+                    const primitive2d::TransformPrimitive2D& rTransformCandidate(
+                        static_cast< const primitive2d::TransformPrimitive2D& >(rCandidate));
+                    process(rTransformCandidate.getChildren());
                     break;
                 }
                 default :

@@ -1861,6 +1861,27 @@ CPPUNIT_TEST_FIXTURE(SvdrawTest, testDiagramConnectorKeepsItsIdentifier)
     CPPUNIT_ASSERT_EQUAL(static_cast<sal_Int32>(8), nConnectors);
 }
 
+CPPUNIT_TEST_FIXTURE(SvdrawTest, testGrafObjSvgTitleWithUndoOff)
+{
+    // The constructor copies the title and description of an SVG to the new object. With undo
+    // off, no undo action refers to the object while it is being constructed, so the constructor
+    // itself keeps it alive while the setters mark it changed.
+    loadFromURL(u"private:factory/sdraw"_ustr);
+    SdrModel& rModel = getFirstDrawPageWithAssert()->getSdrModelFromSdrPage();
+    const bool bUndo = rModel.IsUndoEnabled();
+    rModel.EnableUndo(false);
+    comphelper::ScopeGuard aUndoGuard([&rModel, bUndo] { rModel.EnableUndo(bUndo); });
+
+    Graphic aGraphic;
+    CPPUNIT_ASSERT_EQUAL(ERRCODE_NONE,
+                         GraphicFilter::LoadGraphic(createFileURL(u"svg-title.svg"), OUString(),
+                                                    aGraphic));
+    rtl::Reference<SdrGrafObj> pGrafObj
+        = new SdrGrafObj(rModel, aGraphic, tools::Rectangle(Point(0, 0), Size(1000, 500)));
+    CPPUNIT_ASSERT_EQUAL(u"Image title"_ustr, pGrafObj->GetTitle());
+    CPPUNIT_ASSERT_EQUAL(u"Image description"_ustr, pGrafObj->GetDescription());
+}
+
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
