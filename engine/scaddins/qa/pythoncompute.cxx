@@ -1564,7 +1564,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonListThenScalarIsServiceError)
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(aJson, aOut, sErr));
 }
 
-// A 3D list like [[[1], [2]]] cannot form a 2D grid and should be rejected.
+// A result nested deeper than a list of lists should be rejected.
 CPPUNIT_TEST_FIXTURE(Test, test_jsonThreeLevelColumnIsServiceError)
 {
     using co::pythoncompute::jsonResultToAny;
@@ -1579,6 +1579,18 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonThreeLevelColumnIsServiceError)
         }
     });
     CPPUNIT_ASSERT_EQUAL(ResultKind::ServiceError, jsonResultToAny(aJson, aOut, sErr));
+
+    // Shapes that flatten to a 1×1 matrix, a 3×1 column, or an empty cell should also fail.
+    for (const char* pResult : { "[[[1]]]", "[[1],[2],[[3]]]", "[[[]]]" })
+    {
+        const std::string sJson
+            = std::string(R"({"id":"1","status":"ok","result":)") + pResult + "}";
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(pResult, ResultKind::ServiceError,
+                                     jsonResultToAny(sJson, aOut, sErr));
+        double fErr = 0;
+        CPPUNIT_ASSERT(aOut >>= fErr);
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fErr));
+    }
 }
 
 // A ragged list mixing empty and non-empty rows should be rejected in either order.

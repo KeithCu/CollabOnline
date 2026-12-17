@@ -19,12 +19,10 @@
 #include <sal/log.hxx>
 #include <tools/json_writer.hxx>
 
-#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 using namespace co::pythoncompute;
@@ -272,76 +270,38 @@ void writeAnyValue(tools::JsonWriter& rWriter, const cpo::uno::Any& aValue,
     writeNull(rWriter, oName);
 }
 
-// Convert promoted list elements into a 2D Any grid for ScSequenceToMatrix::CreateMixedMatrix,
-// or an empty string for []. Return false if they cannot form one rectangular 2D matrix.
-bool elemsToAny(const std::vector<cpo::uno::Any>& elems, cpo::uno::Any& rOut)
-{
-    // Map [] to an empty cell like JSON null.
-    if (elems.empty())
-    {
-        rOut <<= OUString();
-        return true;
-    }
-    if (elems[0].getValueTypeClass() != cpo::uno::TypeClass_SEQUENCE)
-    {
-        // Treat a flat scalar list as one 1×N row and reject any nested list after a scalar.
-        for (const auto& e : elems)
-        {
-            if (e.getValueTypeClass() == cpo::uno::TypeClass_SEQUENCE)
-                return false;
-        }
-        rOut <<= cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>>{
-            comphelper::containerToSequence(elems) };
-        return true;
-    }
-    // Stack 1×N row grids of equal length into an R×N grid, rejecting anything else.
-    std::vector<cpo::uno::Sequence<cpo::uno::Any>> aRows;
-    aRows.reserve(elems.size());
-    for (const auto& e : elems)
-    {
-        cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aRowGrid;
-        if (!(e >>= aRowGrid) || aRowGrid.getLength() != 1
-            || (!aRows.empty() && aRowGrid[0].getLength() != aRows[0].getLength()))
-            return false;
-        aRows.push_back(aRowGrid[0]);
-    }
-    rOut <<= comphelper::containerToSequence(aRows);
-    return true;
-}
-
+// Convert aIn to a scalar, 2D grid (1×N if flat), or "" for [] and zero-column rows.
+// ReplyHandler maps null in result to "" and refuses a third list level, keeping rows scalar.
+// Return nullopt on ragged or mixed scalar/row lists.
 std::optional<cpo::uno::Any> toCellValue(const cpo::uno::Any& aIn)
 {
-    cpo::uno::Sequence<cpo::uno::Any> aSeq;
-    if (aIn >>= aSeq)
-    {
-        // Map zero-column rows ([[]], [[],[]]) to an empty cell like [] and null.
-        if (aSeq.hasElements()
-            && std::all_of(aSeq.begin(), aSeq.end(), [](const cpo::uno::Any& e) {
-                   cpo::uno::Sequence<cpo::uno::Any> aRow;
-                   return (e >>= aRow) && !aRow.hasElements();
-               }))
-            return cpo::uno::Any(OUString());
-        std::vector<cpo::uno::Any> elems;
-        elems.reserve(static_cast<size_t>(aSeq.getLength()));
-        for (sal_Int32 i = 0; i < aSeq.getLength(); ++i)
-        {
-            std::optional<cpo::uno::Any> oElem = toCellValue(aSeq[i]);
-            if (!oElem)
-                return std::nullopt;
-            elems.push_back(std::move(*oElem));
-        }
-        cpo::uno::Any aGrid;
-        if (!elemsToAny(elems, aGrid))
-            return std::nullopt;
-        return aGrid;
-    }
-    if (!aIn.hasValue())
+    cpo::uno::Sequence<cpo::uno::Any> aList;
+    if (!(aIn >>= aList))
+        return aIn;
+    if (!aList.hasElements())
         return cpo::uno::Any(OUString());
-    return aIn;
+    if (aList[0].getValueTypeClass() != cpo::uno::TypeClass_SEQUENCE)
+    {
+        for (const auto& e : aList)
+        {
+            if (e.getValueTypeClass() == cpo::uno::TypeClass_SEQUENCE)
+                return std::nullopt;
+        }
+        return cpo::uno::Any(cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>>{ aList });
+    }
+    cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> aGrid(aList.getLength());
+    auto* pRows = aGrid.getArray();
+    for (sal_Int32 i = 0; i < aList.getLength(); ++i)
+    {
+        if (!(aList[i] >>= pRows[i]) || pRows[i].getLength() != pRows[0].getLength())
+            return std::nullopt;
+    }
+    if (!pRows[0].hasElements())
+        return cpo::uno::Any(OUString());
+    return cpo::uno::Any(aGrid);
 }
 
-// Max JSON nesting depth for a reply, counting its outer object.
-// Deeper replies are rejected, which also bounds toCellValue's recursion.
+// Max JSON nesting depth for a reply, counting its outer object. Deeper replies are rejected.
 constexpr int kMaxJsonDepth = 64;
 
 // Decode strict UTF-8 in s to rOut. Reject overlong, surrogate, and >U+10FFFF sequences.
@@ -382,9 +342,9 @@ ReplyMember replyMemberOf(std::string_view sKey)
     return ReplyMember::Other;
 }
 
-// Parse a reply in one orcus::json_parser pass for jsonResultToAny and toCellValue.
-// Check strict UTF-8 on keys and strings, known-member types, depth, and no objects in result.
-// Mark a violation bad and keep reading. A later "id" is still captured.
+// Parse a reply in one pass. Check strict UTF-8 on keys and strings, known-member
+// types, and depth. Reject objects and a third list level in result. Mark violations
+// bad and keep reading to capture a later "id".
 class ReplyHandler final : public orcus::json_handler
 {
 public:
@@ -412,7 +372,13 @@ public:
         if (mnDepth == 0)
             markBad(); // the reply is not an object
         else if (meMember == ReplyMember::Result)
-            maStack.emplace_back();
+        {
+            // Reject a third list level. A result is at most a list of lists.
+            if (maStack.size() == 2)
+                markBad();
+            else
+                maStack.emplace_back();
+        }
         else if (mnDepth == 1 && meMember == ReplyMember::Images)
             mbImages = true;
         else if (mnDepth == 1 && meMember != ReplyMember::Other)
@@ -451,7 +417,11 @@ public:
     void number(double fValue) { value(cpo::uno::Any(fValue)); }
     void boolean_true() { value(cpo::uno::Any(true)); }
     void boolean_false() { value(cpo::uno::Any(false)); }
-    void null() { value(cpo::uno::Any()); }
+    void null()
+    {
+        // Map null in result to an empty cell. For known members, void fails the type check.
+        value(meMember == ReplyMember::Result ? cpo::uno::Any(OUString()) : cpo::uno::Any());
+    }
 
     bool isBad() const { return mbBad; }
     const OUString& getStatus() const { return maStatus; }
@@ -631,12 +601,10 @@ co::pythoncompute::ResultKind co::pythoncompute::jsonResultToAny(std::string_vie
     }
 
     // images[] only — Classic inserts plots; Online v1: short message
-    const bool bResultNull
-        = !oResult->hasValue()
-          || (oResult->getValueTypeClass() == cpo::uno::TypeClass_STRING && [&]() {
-                 OUString s;
-                 return (*oResult >>= s) && s.isEmpty();
-             }());
+    const bool bResultNull = oResult->getValueTypeClass() == cpo::uno::TypeClass_STRING && [&]() {
+        OUString s;
+        return (*oResult >>= s) && s.isEmpty();
+    }();
     // JSON null, [] and [[]] map to empty OUString above; treat that as null result.
     if (aReply.hasImages() && bResultNull)
     {

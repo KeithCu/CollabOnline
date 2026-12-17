@@ -81,11 +81,12 @@ inside `result` is `#VALUE!`, and so is a reply whose `status` or `error` is not
 `transient` not a boolean, `images` not an array, or any key or string not valid UTF-8.
 Non-empty lists and rectangular 2D arrays (including N×1 columns) become `sequence<sequence<any>>`
 for Calc matrix formulas; `[]`, `[[]]` and `[[],[]]` are an empty string (an empty cell, like
-`null`). A list that mixes scalars and rows, or whose rows differ in length, is `#VALUE!` and
-cached like a result. Bare JSON numbers stay scalars; one-element lists are 1×1 matrices.
+`null`). A list that mixes scalars and rows, or whose rows differ in length, or that is nested
+deeper than a list of lists, is `#VALUE!` and cached like a result. Bare JSON numbers stay
+scalars; one-element lists are 1×1 matrices.
 Single-cell formulas currently keep only the matrix's top-left value; automatic spill is deferred.
 
-**JSON depth:** service JSON nested deeper than `kMaxJsonDepth` (64, counting the reply object) is rejected and cached as `#VALUE!`.
+**JSON depth:** service JSON nested deeper than `kMaxJsonDepth` (64, counting the reply object) is rejected and cached as `#VALUE!`; inside `result`, arrays stop at two levels (a list of lists).
 
 ## Build notes
 
