@@ -370,6 +370,9 @@ void ScInterpreter::ScIfError( bool bNAonly )
     {
         // error, calculate 2nd argument
         nGlobalError = FormulaError::NONE;
+        // Drop add-in error details from the replaced error argument.
+        std::erase_if(maAddInDetails,
+                      [this](const AddInDetailEntry& rEntry) { return rEntry.nDepth > sp; });
         aCode.Jump( pJump[ 1 ], pJump[ nJumpCount ] );
     }
     else
@@ -11568,6 +11571,10 @@ void ScInterpreter::ScCall( FormulaCallableRef pCallable, const std::vector<Form
         // volatile macro does.
         if (aInt.GetVolatileType() != NOT_VOLATILE && meVolatileType == NOT_VOLATILE)
             meVolatileType = VOLATILE_MACRO;
+        // Propagate volatile add-in output and pending state from the body.
+        if (aInt.moAddInOutput)
+            moAddInOutput = std::move(aInt.moAddInOutput);
+        mbAsyncResultPending |= aInt.mbAsyncResultPending;
         formula::FormulaConstTokenRef xLambdaResult( aInt.GetResultToken() );
 
         if (aResultType == formula::svMatrixCell)
@@ -11581,6 +11588,9 @@ void ScInterpreter::ScCall( FormulaCallableRef pCallable, const std::vector<Form
             PushError(nGlobalError);
         else
             PushNoValue();
+        // Attach the body's volatile add-in error details to the pushed token.
+        for (AddInDetailEntry& rEntry : aInt.maAddInDetails)
+            maAddInDetails.push_back({ sp, std::move(rEntry.aDetail) });
     }
     else if (eOpCode == ocMacro)
     {

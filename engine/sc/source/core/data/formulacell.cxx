@@ -865,6 +865,7 @@ ScFormulaCell::ScFormulaCell(const ScFormulaCell& rCell, ScDocument& rDoc, const
     mbDynamicArrayMaster(rCell.mbDynamicArrayMaster),
     // A clone is not freshly typed, so the flag drops on copy.
     mbAutoDynamicArrayEligible(false),
+    mbAsyncResultPending(rCell.mbAsyncResultPending),
     cMatrixFlag ( rCell.cMatrixFlag ),
     nSeenInIteration(0),
     nFormatType( rCell.nFormatType ),
@@ -879,9 +880,10 @@ ScFormulaCell::ScFormulaCell(const ScFormulaCell& rCell, ScDocument& rDoc, const
 {
     pCode = rCell.pCode->Clone().release();
 
-    // A Busy result waits for a value that only the original's interpretation receives. A
-    // clone in a document is dirty, so it is interpreted on its own.
-    if (aResult.GetResultError() == FormulaError::Busy && !rDocument.IsClipOrUndo())
+    // A Busy result, or a caught Busy call, waits for a value that only the original's
+    // interpretation receives. A clone in a document is dirty, so it is interpreted on its own.
+    if ((aResult.GetResultError() == FormulaError::Busy || mbAsyncResultPending)
+        && !rDocument.IsClipOrUndo())
         bDirty = true;
 
     //  set back any errors and recompile
@@ -1057,10 +1059,14 @@ ScFormulaCell::ScFormulaCell(const ScFormulaCell& rCell, ScDocument& rDoc, const
 
     if (bSubTotal)
         rDocument.AddSubTotalCell(this);
+    if (rCell.mbHasAddInResultDetail)
+        rDocument.CopyAddInResultDetail(rCell, *this);
 }
 
 ScFormulaCell::~ScFormulaCell()
 {
+    if (mbHasAddInResultDetail)
+        rDocument.ClearAddInResultDetail(*this);
     rDocument.RemoveFromFormulaTrack( this );
     rDocument.RemoveFromFormulaTree( this );
     rDocument.RemoveSubTotalCell(this);
@@ -2210,6 +2216,19 @@ bool ScFormulaCell::Interpret(SCROW nStartOffset, SCROW nEndOffset)
     return bGroupInterpreted;
 }
 
+namespace
+{
+// Clear rCell's add-in result detail, deferring to HandleStuffAfterParallelCalculation on
+// calculation threads.
+bool clearAddInResultDetail(ScDocument& rDoc, ScFormulaCell& rCell, ScInterpreterContext& rContext)
+{
+    if (!rDoc.IsThreadedGroupCalcInProgress())
+        return rDoc.ClearAddInResultDetail(rCell);
+    rContext.maDelayedClearAddInResultDetails.push_back({ rCell.aPos.Col(), rCell.aPos.Row() });
+    return true;
+}
+}
+
 void ScFormulaCell::InterpretTail( ScInterpreterContext& rContext, ScInterpretTailParameter eTailParam )
 {
     RecursionCounter aRecursionCounter( rDocument.GetRecursionHelper(), this);
@@ -2716,6 +2735,24 @@ void ScFormulaCell::InterpretTail( ScInterpreterContext& rContext, ScInterpretTa
             aResult.SetResultError( nErr);
             bChanged = bContentChanged = true;
         }
+        mbAsyncResultPending = pInterpreter->IsAsyncResultPending();
+        // Store the matching error detail, or else non-empty output, or clear any stale entry.
+        // Mark bChanged on updates to refresh views via ScTabView::UpdateFormulas.
+        const std::optional<OUString>& roAddInOutput = pInterpreter->GetAddInOutput();
+        if (const ScAddInResultDetail* pDetail
+            = pInterpreter->GetAddInErrorDetail(aResult.GetResultError()))
+        {
+            if (rDocument.SetAddInResultDetail(*this, *pDetail))
+                bChanged = true;
+        }
+        else if (roAddInOutput && !roAddInOutput->isEmpty())
+        {
+            if (rDocument.SetAddInResultDetail(
+                    *this, { OUString(), OUString(), FormulaError::NONE, *roAddInOutput }))
+                bChanged = true;
+        }
+        else if (mbHasAddInResultDetail && clearAddInResultDetail(rDocument, *this, rContext))
+            bChanged = true;
 
         if (bContentChanged && rDocument.IsStreamValid(aPos.Tab()))
         {
@@ -2786,6 +2823,10 @@ void ScFormulaCell::InterpretTail( ScInterpreterContext& rContext, ScInterpretTa
     {
         // Cells with compiler errors should not be marked dirty forever
         OSL_ENSURE( pCode->GetCodeError() != FormulaError::NONE, "no RPN code and no errors ?!?!" );
+        mbAsyncResultPending = false;
+        // Drop any stale add-in detail on compile error.
+        if (mbHasAddInResultDetail && clearAddInResultDetail(rDocument, *this, rContext))
+            bChanged = true;
         ResetDirty();
     }
 

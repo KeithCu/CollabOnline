@@ -145,6 +145,11 @@ private:
     // master. False keeps the cell as a plain single-cell formula that
     // returns the upper-left of any array result.
     bool mbAutoDynamicArrayEligible : 1 = false;
+    // True if the last evaluation reached a Busy volatile add-in result, even if caught.
+    // Keeps the cell settling even when its own result is not Busy.
+    bool mbAsyncResultPending : 1 = false;
+    // True when the document stores add-in detail or output for this cell.
+    bool mbHasAddInResultDetail : 1 = false;
     ScMatrixMode    cMatrixFlag      : 8;
     sal_uInt16      nSeenInIteration : 16;   // Iteration cycle in which the cell was last encountered
     SvNumFormatType nFormatType      : 16;
@@ -179,6 +184,9 @@ private:
                                      bool& bDependencyComputed,
                                      bool& bDependencyCheckFailed);
     bool InterpretInvariantFormulaGroup();
+
+    friend class ScDocument; // for SetHasAddInResultDetail
+    void SetHasAddInResultDetail(bool bHas) { mbHasAddInResultDetail = bHas; }
 
 public:
 
@@ -411,6 +419,8 @@ public:
     SC_DLLPUBLIC static void ResolveImplicitIntersection(ScTokenArray& rCode, ScDocument& rDoc,
                                                         const ScAddress& rPos);
     void SetAutoDynamicArrayEligible( bool bEligible ) { mbAutoDynamicArrayEligible = bEligible; }
+    bool IsAsyncResultPending() const { return mbAsyncResultPending; }
+    bool HasAddInResultDetail() const { return mbHasAddInResultDetail; }
     ScTokenArray*   GetCode() { return pCode;}
     const ScTokenArray* GetCode() const { return pCode;}
 

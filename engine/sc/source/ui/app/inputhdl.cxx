@@ -1207,6 +1207,7 @@ ScInputHandler::ScInputHandler()
         mbPartialPrefix(false),
         mbEditingExistingContent(false),
         mbKeepURLFields(false),
+        mbCellFormulaErrorSent(false),
         nValidation( 0 ),
         eAttrAdjust( SvxCellHorJustify::Standard ),
         fScaleX( 1.0 ),
@@ -4964,6 +4965,7 @@ void ScInputHandler::NotifyChange( const ScInputHdlState* pState,
                 ScDocShell* pDocSh = pActiveViewSh->GetViewData().GetDocShell();
                 ScDocument& rDoc = pDocSh->GetDocument();
 
+                const bool bCursorPosChanged = pState->GetPos() != aCursorPos;
                 aCursorPos  = pState->GetPos();
 
                 if ( pData )
@@ -4974,6 +4976,8 @@ void ScInputHandler::NotifyChange( const ScInputHdlState* pState,
                     bTxtMod = ( aString != aCurrentText );
                 else
                     bTxtMod = ( aString != GetEditText(mpEditEngine.get()) );
+
+                const bool bUpdateKit = comphelper::COKit::isActive() && pActiveViewSh;
 
                 if ( bTxtMod || bForce )
                 {
@@ -4993,8 +4997,6 @@ void ScInputHandler::NotifyChange( const ScInputHdlState* pState,
                         aCurrentText = aString;
                         bTextValid = true;              //! To begin with remember as a string
                     }
-
-                    const bool bUpdateKit = comphelper::COKit::isActive() && pActiveViewSh;
 
                     if (pInputWin)
                     {
@@ -5017,29 +5019,55 @@ void ScInputHandler::NotifyChange( const ScInputHdlState* pState,
 
                         pActiveViewSh->KitSendFormulabarUpdate(pActiveView, aString, aSel);
                         pActiveViewSh->viewCallback(COKitCallbackType::CELL_FORMULA, aString.toUtf8());
+                    }
+                }
 
-                        // Send formula error info if the current cell has one
+                // Send formula error info for the current cell. Resend on cursor moves even when
+                // formula text matches to avoid keeping the previous cell's error.
+                if (bUpdateKit && (bTxtMod || bForce || bCursorPosChanged))
+                {
+                    bool bErrorSent = false;
+                    ScFormulaCell* pFormulaCell = rDoc.GetFormulaCell(aCursorPos);
+                    if (pFormulaCell)
+                    {
+                        FormulaError nErr = pFormulaCell->GetRawError();
+                        if (nErr != FormulaError::NONE)
                         {
-                            ScFormulaCell* pFormulaCell = rDoc.GetFormulaCell(aCursorPos);
-                            if (pFormulaCell)
+                            tools::JsonWriter aJsonWriter;
+                            aJsonWriter.put("commandName", "CellFormulaError");
                             {
-                                FormulaError nErr = pFormulaCell->GetRawError();
-                                if (nErr != FormulaError::NONE)
+                                auto aState = aJsonWriter.startNode("state");
+                                aJsonWriter.put("error", ScGlobal::GetErrorString(nErr));
+                                aJsonWriter.put("errorCode", static_cast<int>(nErr));
+                                OUString aDescription = ScGlobal::GetLongErrorString(nErr);
+                                // Substitute the reported reason and optional details for failed
+                                // volatile add-in calls.
+                                if (OUString aLine = rDoc.GetAddInErrorLine(*pFormulaCell, nErr);
+                                    !aLine.isEmpty())
                                 {
-                                    tools::JsonWriter aJsonWriter;
-                                    aJsonWriter.put("commandName", "CellFormulaError");
-                                    {
-                                        auto aState = aJsonWriter.startNode("state");
-                                        aJsonWriter.put("error", ScGlobal::GetErrorString(nErr));
-                                        aJsonWriter.put("errorCode", static_cast<int>(nErr));
-                                        aJsonWriter.put("errorDescription", ScGlobal::GetLongErrorString(nErr));
-                                    }
-                                    pActiveViewSh->viewCallback(COKitCallbackType::STATE_CHANGED,
-                                                                aJsonWriter.finishAndGetAsOString());
+                                    aDescription = std::move(aLine);
+                                    const OUString aDetails
+                                        = rDoc.GetAddInErrorDetails(*pFormulaCell);
+                                    if (!aDetails.isEmpty())
+                                        aJsonWriter.put("details", aDetails);
                                 }
+                                aJsonWriter.put("errorDescription", aDescription);
                             }
+                            pActiveViewSh->viewCallback(COKitCallbackType::STATE_CHANGED,
+                                                        aJsonWriter.finishAndGetAsOString());
+                            bErrorSent = true;
                         }
                     }
+                    // Send an empty state to clear a previously sent error when none applies now.
+                    if (mbCellFormulaErrorSent && !bErrorSent)
+                    {
+                        tools::JsonWriter aJsonWriter;
+                        aJsonWriter.put("commandName", "CellFormulaError");
+                        aJsonWriter.put("state", "");
+                        pActiveViewSh->viewCallback(COKitCallbackType::STATE_CHANGED,
+                                                    aJsonWriter.finishAndGetAsOString());
+                    }
+                    mbCellFormulaErrorSent = bErrorSent;
                 }
 
                 if ( pInputWin || comphelper::COKit::isActive())                        // Named range input

@@ -121,6 +121,8 @@ private:
     bool                    mbEditingExistingContent:1;
     /// True while editing starts with the address links of the cell left as fields.
     bool                    mbKeepURLFields:1;
+    /// True after sending the cursor cell's error until a clearing state is sent.
+    bool                    mbCellFormulaErrorSent:1;
 
     sal_uLong                   nValidation;
     SvxCellHorJustify       eAttrAdjust;
@@ -291,6 +293,8 @@ public:
     void            SetSelIsRef(bool bSet)  { bSelIsRef = bSet; }
 
     void            SetKeepURLFields(bool bSet) { mbKeepURLFields = bSet; }
+
+    bool            IsCellFormulaErrorSent() const { return mbCellFormulaErrorSent; }
 
     void            ShowRefFrame();
 

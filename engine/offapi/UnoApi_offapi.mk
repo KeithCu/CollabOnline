@@ -4017,7 +4017,10 @@ $(eval $(call gb_UnoApi_add_idlfiles,offapi,com/sun/star/xsd,\
 
 $(eval $(call gb_UnoApi_add_idlfiles,offapi,org/collaboraoffice/sheet,\
 	AddInFunctionCapability \
+	VolatileResultDetail \
 	XAddInFunctionCapabilities \
+	XVolatileResultClaim \
+	XVolatileResultDetail \
 	XVolatileResultHardRecalc \
 ))
 

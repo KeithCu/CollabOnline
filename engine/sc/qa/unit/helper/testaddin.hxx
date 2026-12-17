@@ -20,12 +20,62 @@
 #include <com/sun/star/sheet/XAddIn.hpp>
 #include <com/sun/star/sheet/XCellRangeData.hpp>
 #include <com/sun/star/sheet/XFunctionAccess.hpp>
+#include <com/sun/star/sheet/XResultListener.hpp>
+#include <com/sun/star/sheet/XVolatileResult.hpp>
+#include <com/sun/star/table/CellAddress.hpp>
 #include <cppuhelper/implbase.hxx>
 #include <cpo/uno/Any.hxx>
 #include <cpo/uno/Sequence.hxx>
+#include <formula/errorcodes.hxx>
+#include <org/collaboraoffice/sheet/VolatileResultDetail.hpp>
 #include <org/collaboraoffice/sheet/XAddInFunctionCapabilities.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultClaim.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultDetail.hpp>
 #include <rtl/ref.hxx>
 #include <rtl/ustring.hxx>
+
+#include <unordered_map>
+#include <vector>
+
+/** Test volatile result implementing XVolatileResult, XVolatileResultClaim, and
+    XVolatileResultDetail. Tests drive transitions synchronously via finish() and
+    setClaimAnswer(). */
+class SCQAHELPER_DLLPUBLIC TestVolatileResult final
+    : public cppu::WeakImplHelper<css::sheet::XVolatileResult,
+                                  org::collaboraoffice::sheet::XVolatileResultClaim,
+                                  org::collaboraoffice::sheet::XVolatileResultDetail>
+{
+public:
+    explicit TestVolatileResult(
+        cpo::uno::Any aInitialValue = cpo::uno::Any(CreateDoubleError(FormulaError::Busy)),
+        org::collaboraoffice::sheet::VolatileResultDetail aDetail = {});
+
+    void finish(cpo::uno::Any aValue,
+                org::collaboraoffice::sheet::VolatileResultDetail aDetail = {});
+    void setClaimAnswer(bool bRerun) { mbClaimAnswer = bRerun; }
+    sal_Int32 getClaimCount() const { return mnClaimCount; }
+    const std::vector<css::table::CellAddress>& getClaimedCells() const { return maClaimedCells; }
+
+    // XVolatileResult
+    void addResultListener(
+        const cpo::uno::Reference<css::sheet::XResultListener>& rListener) override;
+    void removeResultListener(
+        const cpo::uno::Reference<css::sheet::XResultListener>& rListener) override;
+
+    // XVolatileResultClaim
+    bool claim(const css::table::CellAddress& rCell) override;
+
+    // XVolatileResultDetail
+    org::collaboraoffice::sheet::VolatileResultDetail getDetail() override;
+
+private:
+    std::vector<cpo::uno::Reference<css::sheet::XResultListener>> maListeners;
+    cpo::uno::Any maCurrent;
+    org::collaboraoffice::sheet::VolatileResultDetail maDetail;
+    bool mbClaimAnswer = false;
+    sal_Int32 mnClaimCount = 0;
+    std::vector<css::table::CellAddress> maClaimedCells;
+};
 
 /** Generic Calc add-in used by unit tests.
     Exposes two spreadsheet functions through standard UNO interfaces:
@@ -44,10 +94,14 @@ public:
     explicit TestAddIn(sal_Int32 nCallCapabilities = 0, sal_Int32 nArrayCapabilities = 0);
 
     sal_Int32 getCallCount() const { return mnCallCount; }
+    void setThrowFromCall(sal_Int32 nCall) { mnThrowFromCall = nCall; }
     const cpo::uno::Sequence<cpo::uno::Any>& getLastCallArguments() const
     {
         return maLastCallArguments;
     }
+    void setVolatileResult(const cpo::uno::Reference<css::sheet::XVolatileResult>& rResult);
+    void setVolatileResult(const OUString& rKey,
+                           const cpo::uno::Reference<css::sheet::XVolatileResult>& rResult);
 
     // XAddIn
     OUString getProgrammaticFuntionName(const OUString& rDisplayName) override;
@@ -82,8 +136,11 @@ private:
     sal_Int32 mnCallCapabilities;
     sal_Int32 mnArrayCapabilities;
     sal_Int32 mnCallCount = 0;
+    sal_Int32 mnThrowFromCall = 0;
     cpo::uno::Sequence<cpo::uno::Any> maLastCallArguments;
     cpo::uno::Sequence<cpo::uno::Sequence<cpo::uno::Any>> maDataArray;
+    cpo::uno::Reference<css::sheet::XVolatileResult> mxDefaultResult;
+    std::unordered_map<OUString, cpo::uno::Reference<css::sheet::XVolatileResult>> maKeyedResults;
 };
 
 /** Registers a TestAddIn in the process service manager and clears ScGlobal::GetAddInCollection()

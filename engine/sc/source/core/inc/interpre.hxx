@@ -23,6 +23,9 @@
 
 #include <rtl/math.hxx>
 #include <rtl/ustring.hxx>
+#include <cpo/uno/Reference.h>
+#include <org/collaboraoffice/sheet/XVolatileResultClaim.hpp>
+#include <addinresultdetail.hxx>
 #include <unotools/textsearch.hxx>
 #include <formula/callable.hxx>
 #include <formula/errorcodes.hxx>
@@ -263,6 +266,26 @@ private:
     // flag is set when two operands carried different ranges, leaving no single one.
     std::optional<ScComplexRefData> moMatrixOperandRange;
     bool mbMatrixOperandRangeConflict = false;
+    // Error details from volatile add-in calls in call order. nDepth tracks the error token's
+    // stack slot (sp after push, clamped after each opcode). IFERROR drops entries from replaced
+    // arguments.
+    struct AddInDetailEntry
+    {
+        sal_uInt16 nDepth;
+        ScAddInResultDetail aDetail;
+    };
+    std::vector<AddInDetailEntry> maAddInDetails;
+    // Output from the last volatile add-in call supporting XVolatileResultDetail reached by this
+    // evaluation. Reported empty while pending.
+    std::optional<OUString> moAddInOutput;
+    // Volatile results claimed once during this evaluation of a document cell's own formula.
+    std::vector<cpo::uno::Reference<org::collaboraoffice::sheet::XVolatileResultClaim>>
+        maClaimedResults;
+    // True when the cell started Busy or with a pending caught volatile call.
+    // Settling skips reruns and records maClaimedResults claims at the end once all calls settle.
+    bool mbSettlingAsyncResult = false;
+    // True if any reached volatile add-in result is still Busy, even if caught.
+    bool mbAsyncResultPending = false;
 
     const formula::FormulaToken* pCur;  // current token
     const formula::FormulaToken* pStack[ MAXSTACK ]; // the current stack
@@ -1249,6 +1272,11 @@ public:
             { mpLinkManager = pLinkMgr; }
 
     FormulaError                GetError() const            { return nGlobalError; }
+    bool                        IsAsyncResultPending() const { return mbAsyncResultPending; }
+    /// Return failure detail of the last failed volatile add-in call matching nErr, or nullptr.
+    const ScAddInResultDetail*  GetAddInErrorDetail(FormulaError nErr) const;
+    /// Return output from the last volatile add-in call reached by this evaluation, if any.
+    const std::optional<OUString>& GetAddInOutput() const { return moAddInOutput; }
     formula::StackVar           GetResultType() const       { return xResult->GetType(); }
     const svl::SharedString & GetStringResult() const;
     double                      GetNumResult() const        { return static_cast<const formula::FormulaDoubleToken*>(xResult.get())->GetDouble(); }

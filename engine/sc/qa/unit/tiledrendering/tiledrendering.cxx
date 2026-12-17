@@ -17,6 +17,7 @@
 #include <test/helper/transferable.hxx>
 #include <comphelper/processfactory.hxx>
 #include <comphelper/propertysequence.hxx>
+#include <sfx2/bindings.hxx>
 #include <sfx2/dispatch.hxx>
 #include <sfx2/viewfrm.hxx>
 #include <svl/stritem.hxx>
@@ -24,6 +25,7 @@
 #include <vcl/scheduler.hxx>
 #include <comphelper/kit.hxx>
 #include <comphelper/propertyvalue.hxx>
+#include <comphelper/scopeguard.hxx>
 #include <sfx2/childwin.hxx>
 #include <sfx2/kit/helper.hxx>
 #include <svx/svdpage.hxx>
@@ -38,11 +40,18 @@
 #include <com/sun/star/beans/XPropertySet.hpp>
 
 #include <sc.hrc>
+#include <appoptio.hxx>
+#include <attrib.hxx>
 #include <postit.hxx>
 #include <scitems.hxx>
 #include <patattr.hxx>
 #include <document.hxx>
+#include <formulacell.hxx>
 #include <docuno.hxx>
+#include <tabprotection.hxx>
+#include <testaddin.hxx>
+#include <formula/errorcodes.hxx>
+#include <org/collaboraoffice/sheet/VolatileResultDetail.hpp>
 #include <drwlayer.hxx>
 #include <editutil.hxx>
 #include <undomanager.hxx>
@@ -3880,6 +3889,358 @@ CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testRowShorterThanPixelIsOnePixel)
     const tools::Long nOneByOne = pViewData->GetScrPos(0, nRows, SC_SPLIT_TOPLEFT, false).Y();
     CPPUNIT_ASSERT_EQUAL(tools::Long(nRows), nOneByOne);
     CPPUNIT_ASSERT_EQUAL(nOneByOne, nSummed);
+}
+
+// Recalculating the selected cell should resend its error state without a cursor move and clear
+// it once the error resolves, unless the cell is unchanged or being edited.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testFormulaErrorRefreshesSelectedCell)
+{
+    comphelper::COKit::setCompatFlag(comphelper::COKit::Compat::scPrintTwipsMsgs);
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    pModelObj->setClientVisibleArea(tools::Rectangle(0, 0, 28050, 10605));
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScTabViewShell* pView = pViewData->GetViewShell();
+    CPPUNIT_ASSERT(pView);
+    ScDocShell* pDocSh = pViewData->GetDocShell();
+    CPPUNIT_ASSERT(pDocSh);
+    ScDocument& rDoc = pViewData->GetDocument();
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aB1(1, 0, 0);
+    rDoc.SetString(aA1, u"=1/B1"_ustr);
+    rDoc.SetValue(aB1, 1.0);
+    rDoc.CalcAll();
+    CPPUNIT_ASSERT_EQUAL(1.0, rDoc.GetValue(aA1));
+    pView->SetCursor(0, 0);
+    Scheduler::ProcessEventsToIdle();
+
+    ScTestViewCallback aView;
+    boost::property_tree::ptree aState;
+    const auto takeState = [&aState](ScTestViewCallback& rView)
+    {
+        const auto it = rView.m_aStateChanges.find("CellFormulaError");
+        if (it == rView.m_aStateChanges.end())
+            return false;
+        aState = it->second.get_child("state");
+        rView.m_aStateChanges.erase(it);
+        return true;
+    };
+    takeState(aView);
+
+    // Change B1 to 0 to make the selected cell A1 fail.
+    CPPUNIT_ASSERT(pDocSh->GetDocFunc().SetValueCell(aB1, 0.0, false));
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT(takeState(aView));
+    CPPUNIT_ASSERT_EQUAL(std::string("#DIV/0!"), aState.get<std::string>("error"));
+    CPPUNIT_ASSERT_EQUAL(aA1.Col(), pViewData->GetCurX());
+    CPPUNIT_ASSERT_EQUAL(aA1.Row(), pViewData->GetCurY());
+
+    // Restore B1 to clear the error. A subsequent value change should send no error state.
+    CPPUNIT_ASSERT(pDocSh->GetDocFunc().SetValueCell(aB1, 1.0, false));
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(1.0, rDoc.GetValue(aA1));
+    CPPUNIT_ASSERT(takeState(aView));
+    CPPUNIT_ASSERT(aState.empty());
+    CPPUNIT_ASSERT(aState.data().empty());
+    CPPUNIT_ASSERT(pDocSh->GetDocFunc().SetValueCell(aB1, 2.0, false));
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(0.5, rDoc.GetValue(aA1));
+    CPPUNIT_ASSERT(!takeState(aView));
+
+    // While A1 is being edited, a recalculation should not resend its error state.
+    pModelObj->postKeyEvent(COKitKeyEventType::DOWN, 0, awt::Key::F2);
+    pModelObj->postKeyEvent(COKitKeyEventType::UP, 0, awt::Key::F2);
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT(hasEditView(*pViewData));
+    takeState(aView);
+    CPPUNIT_ASSERT(pDocSh->GetDocFunc().SetValueCell(aB1, 0.0, false));
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT(!takeState(aView));
+}
+
+// Replacing or deleting a formula cell in one view should clear the shown error in another view
+// whose cursor sits on that cell, while leaving a view with no error quiet.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testFormulaErrorClearedInOtherView)
+{
+    comphelper::COKit::setCompatFlag(comphelper::COKit::Compat::scPrintTwipsMsgs);
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    pModelObj->setClientVisibleArea(tools::Rectangle(0, 0, 28050, 10605));
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScTabViewShell* pView1 = pViewData->GetViewShell();
+    CPPUNIT_ASSERT(pView1);
+    ScDocShell* pDocSh = pViewData->GetDocShell();
+    CPPUNIT_ASSERT(pDocSh);
+    ScDocument& rDoc = pViewData->GetDocument();
+    const ScAddress aA1(0, 0, 0);
+
+    ScTestViewCallback aView1;
+    boost::property_tree::ptree aState;
+    const auto takeState = [&aState](ScTestViewCallback& rView)
+    {
+        const auto it = rView.m_aStateChanges.find("CellFormulaError");
+        if (it == rView.m_aStateChanges.end())
+            return false;
+        aState = it->second.get_child("state");
+        rView.m_aStateChanges.erase(it);
+        return true;
+    };
+    const auto showError = [&]()
+    {
+        rDoc.SetString(aA1, u"=1/0"_ustr);
+        rDoc.CalcAll();
+        pView1->SetCursor(1, 0);
+        Scheduler::ProcessEventsToIdle();
+        pView1->SetCursor(0, 0);
+        Scheduler::ProcessEventsToIdle();
+        CPPUNIT_ASSERT(takeState(aView1));
+        CPPUNIT_ASSERT_EQUAL(std::string("#DIV/0!"), aState.get<std::string>("error"));
+    };
+    showError();
+
+    // Open a second view with its cursor on B1.
+    const int nView1 = KitHelper::getCurrentView();
+    KitHelper::createView();
+    pModelObj->initializeForTiledRendering(cpo::uno::Sequence<beans::PropertyValue>());
+    ScTabViewShell* pView2 = dynamic_cast<ScTabViewShell*>(SfxViewShell::Current());
+    CPPUNIT_ASSERT(pView2);
+    CPPUNIT_ASSERT(pView2 != pView1);
+    const int nView2 = KitHelper::getCurrentView();
+    ScTestViewCallback aView2(/*bDeleteListenerOnDestruct*/ false);
+    pView2->SetCursor(1, 0);
+    Scheduler::ProcessEventsToIdle();
+    takeState(aView1);
+    takeState(aView2);
+
+    // Replace A1 with a plain value.
+    CPPUNIT_ASSERT(pDocSh->GetDocFunc().SetValueCell(aA1, 42.0, false));
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT(takeState(aView1));
+    CPPUNIT_ASSERT(aState.empty());
+    CPPUNIT_ASSERT(aState.data().empty());
+    CPPUNIT_ASSERT(!takeState(aView2));
+
+    // Another value edit should send neither an error state nor an input-line update.
+    aView1.m_sCellFormula = OString();
+    CPPUNIT_ASSERT(pDocSh->GetDocFunc().SetValueCell(aA1, 43.0, false));
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT(!takeState(aView1));
+    CPPUNIT_ASSERT_EQUAL(OString(), aView1.m_sCellFormula);
+
+    // Re-enter the error and delete A1 from the second view.
+    KitHelper::setView(nView1);
+    showError();
+    KitHelper::setView(nView2);
+    Scheduler::ProcessEventsToIdle();
+    takeState(aView1);
+    takeState(aView2);
+    ScMarkData aMark(rDoc.GetSheetLimits());
+    aMark.SetMarkArea(ScRange(aA1));
+    CPPUNIT_ASSERT(
+        pDocSh->GetDocFunc().DeleteContents(aMark, InsertDeleteFlags::CONTENTS, true, true));
+    Scheduler::ProcessEventsToIdle();
+    CPPUNIT_ASSERT_EQUAL(CELLTYPE_NONE, rDoc.GetCellType(aA1));
+    CPPUNIT_ASSERT(takeState(aView1));
+    CPPUNIT_ASSERT(aState.empty());
+    CPPUNIT_ASSERT(aState.data().empty());
+    CPPUNIT_ASSERT(!takeState(aView2));
+
+    KitHelper::destroyView(nView2);
+    KitHelper::setView(nView1);
+}
+
+// Moving the cursor between two cells with identical formula text should still update the
+// error state to match the new cell's result.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testFormulaErrorFollowsSameTextCursorMove)
+{
+    createDoc("empty.ods");
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScTabViewShell* pView = pViewData->GetViewShell();
+    CPPUNIT_ASSERT(pView);
+    ScDocument& rDoc = pViewData->GetDocument();
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aA2(0, 1, 0);
+    rDoc.SetString(aA1, u"=1/(ROW()-1)"_ustr);
+    rDoc.SetString(aA2, u"=1/(ROW()-1)"_ustr);
+    rDoc.CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::DivisionByZero, rDoc.GetFormulaCell(aA1)->GetErrCode());
+    CPPUNIT_ASSERT_EQUAL(1.0, rDoc.GetValue(aA2));
+
+    ScTestViewCallback aView;
+    pView->SetCursor(1, 0);
+    Scheduler::ProcessEventsToIdle();
+
+    boost::property_tree::ptree aState;
+    const auto takeState = [&aState, &aView]() {
+        const auto it = aView.m_aStateChanges.find("CellFormulaError");
+        CPPUNIT_ASSERT(it != aView.m_aStateChanges.end());
+        aState = it->second.get_child("state");
+        aView.m_aStateChanges.erase(it);
+    };
+    const auto select = [&pView, &aView](const ScAddress& rPos) {
+        aView.m_aStateChanges.erase("CellFormulaError");
+        pView->SetCursor(rPos.Col(), rPos.Row());
+        Scheduler::ProcessEventsToIdle();
+    };
+
+    select(aA1);
+    takeState();
+    CPPUNIT_ASSERT_EQUAL(std::string("#DIV/0!"), aState.get<std::string>("error"));
+
+    // Move from the failing cell to the succeeding cell with identical text.
+    select(aA2);
+    takeState();
+    CPPUNIT_ASSERT(aState.empty());
+    CPPUNIT_ASSERT(aState.data().empty());
+
+    // Move back to the failing cell.
+    select(aA1);
+    takeState();
+    CPPUNIT_ASSERT_EQUAL(std::string("#DIV/0!"), aState.get<std::string>("error"));
+}
+
+// A failing volatile add-in cell should show its reason and details in error help and the status
+// bar, hide them under sheet protection, and clear the error once the call succeeds.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testVolatileResultDetailInErrorHelpAndStatusBar)
+{
+    comphelper::COKit::setCompatFlag(comphelper::COKit::Compat::scPrintTwipsMsgs);
+    ScModelObj* pModelObj = createDoc("empty.ods");
+    pModelObj->setClientVisibleArea(tools::Rectangle(0, 0, 28050, 10605));
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScTabViewShell* pView = pViewData->GetViewShell();
+    CPPUNIT_ASSERT(pView);
+    ScDocument& rDoc = pViewData->GetDocument();
+
+    ScopedTestAddIn aAddIn;
+    rtl::Reference<TestVolatileResult> xErr = new TestVolatileResult(
+        cpo::uno::Any(CreateDoubleError(FormulaError::NoValue)),
+        org::collaboraoffice::sheet::VolatileResultDetail{ u"bad input\nsecond line"_ustr,
+                                                           u"line1\nline2"_ustr, OUString() });
+    aAddIn.get().setVolatileResult(u"err"_ustr, xErr);
+
+    const ScAddress aA1(0, 0, 0);
+    rDoc.SetString(aA1, u"=TESTFN(\"err\")"_ustr);
+    rDoc.CalcAll();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, rDoc.GetFormulaCell(aA1)->GetErrCode());
+
+    ScTestViewCallback aView;
+    const auto selectA1 = [&]() {
+        pView->SetCursor(1, 0);
+        Scheduler::ProcessEventsToIdle();
+        aView.m_aStateChanges.erase("CellFormulaError");
+        pView->SetCursor(0, 0);
+        Scheduler::ProcessEventsToIdle();
+        const auto it = aView.m_aStateChanges.find("CellFormulaError");
+        CPPUNIT_ASSERT(it != aView.m_aStateChanges.end());
+        boost::property_tree::ptree aState = it->second.get_child("state");
+        aView.m_aStateChanges.erase(it);
+        return aState;
+    };
+    const auto statusText = [&]() {
+        std::unique_ptr<SfxPoolItem> pState;
+        pView->GetViewFrame().GetBindings().QueryState(SID_TABLE_CELL, pState);
+        const auto* pText = dynamic_cast<const SfxStringItem*>(pState.get());
+        CPPUNIT_ASSERT(pText);
+        return pText->GetValue();
+    };
+
+    // Unprotected cell should report the first reason line, full details, and status-bar reason.
+    {
+        const boost::property_tree::ptree aState = selectA1();
+        CPPUNIT_ASSERT_EQUAL(std::string("#VALUE!"), aState.get<std::string>("error"));
+        CPPUNIT_ASSERT_EQUAL(std::string("bad input"),
+                             aState.get<std::string>("errorDescription"));
+        CPPUNIT_ASSERT_EQUAL(std::string("line1\nline2"), aState.get<std::string>("details"));
+
+        const OUString aStatus = statusText();
+        CPPUNIT_ASSERT(aStatus.startsWith("#VALUE!"));
+        CPPUNIT_ASSERT(aStatus.endsWith("bad input"));
+    }
+
+    // Protected sheet with hidden formulas should fall back to standard error text without details.
+    rDoc.ApplyAttr(aA1.Col(), aA1.Row(), aA1.Tab(), ScProtectionAttr(true, true));
+    ScTableProtection aProtect;
+    aProtect.setProtected(true);
+    rDoc.SetTabProtection(0, &aProtect);
+    {
+        const boost::property_tree::ptree aState = selectA1();
+        CPPUNIT_ASSERT_EQUAL(std::string("#VALUE!"), aState.get<std::string>("error"));
+        CPPUNIT_ASSERT_EQUAL(ScResId(STR_LONG_ERR_NO_VALUE),
+                             OUString::fromUtf8(aState.get<std::string>("errorDescription")));
+        CPPUNIT_ASSERT_EQUAL(std::size_t(0), aState.count("details"));
+        CPPUNIT_ASSERT_EQUAL(ScResId(STR_LONG_ERR_NO_VALUE), statusText());
+    }
+
+    // Unprotecting should restore the detail. Resolving the call should clear the error without
+    // moving the cursor.
+    rDoc.SetTabProtection(0, nullptr);
+    {
+        const boost::property_tree::ptree aState = selectA1();
+        CPPUNIT_ASSERT_EQUAL(std::string("bad input"),
+                             aState.get<std::string>("errorDescription"));
+    }
+    xErr->finish(cpo::uno::Any(42.0));
+    Scheduler::ProcessEventsToIdle();
+    const auto it = aView.m_aStateChanges.find("CellFormulaError");
+    CPPUNIT_ASSERT(it != aView.m_aStateChanges.end());
+    const boost::property_tree::ptree& rCleared = it->second.get_child("state");
+    CPPUNIT_ASSERT(rCleared.empty());
+    CPPUNIT_ASSERT(rCleared.data().empty());
+}
+
+// The status bar should show an add-in error reason only when the summary function reports
+// the cell error. Average keeps the error and reason, while Count and CountA drop both.
+CPPUNIT_TEST_FIXTURE(ScTiledRenderingTest, testAddInErrorDetailInStatusBarFunctions)
+{
+    createDoc("empty.ods");
+    ScViewData* pViewData = ScDocShell::GetViewData();
+    CPPUNIT_ASSERT(pViewData);
+    ScTabViewShell* pView = pViewData->GetViewShell();
+    CPPUNIT_ASSERT(pView);
+    ScDocument& rDoc = pViewData->GetDocument();
+    // A1 is a #VALUE! with a reason, A2 a #DIV/0!.
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aA2(0, 1, 0);
+    rDoc.SetString(aA1, u"=\"a\"+1"_ustr);
+    rDoc.SetString(aA2, u"=1/0"_ustr);
+    rDoc.CalcAll();
+    const OUString aReason(u"ZeroDivisionError: division by zero"_ustr);
+    CPPUNIT_ASSERT(rDoc.SetAddInResultDetail(
+        *rDoc.GetFormulaCell(aA1), { aReason, OUString(), FormulaError::NoValue, OUString() }));
+
+    const ScAppOptions aSavedOptions = ScModule::get()->GetAppOptions();
+    const comphelper::ScopeGuard aRestoreOptions(
+        [&aSavedOptions] { ScModule::get()->SetAppOptions(aSavedOptions); });
+    const auto setStatusFunction = [](ScSubTotalFunc eFunc) {
+        ScAppOptions aOptions = ScModule::get()->GetAppOptions();
+        aOptions.SetStatusFunc(1U << eFunc);
+        ScModule::get()->SetAppOptions(aOptions);
+    };
+    const auto statusText = [&]() {
+        std::unique_ptr<SfxPoolItem> pState;
+        pView->GetViewFrame().GetBindings().QueryState(SID_TABLE_CELL, pState);
+        const auto* pText = dynamic_cast<const SfxStringItem*>(pState.get());
+        CPPUNIT_ASSERT(pText);
+        return pText->GetValue();
+    };
+    // Place the cursor on A1 and select A1:A2.
+    pView->SetCursor(1, 0);
+    Scheduler::ProcessEventsToIdle();
+    pView->SetCursor(aA1.Col(), aA1.Row());
+    Scheduler::ProcessEventsToIdle();
+    pView->GetViewData().GetMarkData().SetMarkArea(ScRange(aA1, aA2));
+    // Count is 0 because errors are not numbers. CountA is 2 because both cells are non-empty.
+    setStatusFunction(SUBTOTAL_FUNC_CNT);
+    CPPUNIT_ASSERT_EQUAL(OUString(ScResId(STR_FUN_TEXT_COUNT) + ": 0"), statusText());
+    setStatusFunction(SUBTOTAL_FUNC_CNT2);
+    CPPUNIT_ASSERT_EQUAL(OUString(ScResId(STR_FUN_TEXT_COUNT2) + ": 2"), statusText());
+    setStatusFunction(SUBTOTAL_FUNC_AVE);
+    const OUString aStatus = statusText();
+    CPPUNIT_ASSERT(aStatus.startsWith("#VALUE!"));
+    CPPUNIT_ASSERT(aStatus.endsWith(aReason));
+    pView->GetViewData().GetMarkData().ResetMark();
 }
 
 CPPUNIT_PLUGIN_IMPLEMENT();

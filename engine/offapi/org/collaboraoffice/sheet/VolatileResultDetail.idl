@@ -1,0 +1,31 @@
+/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4; fill-column: 100 -*- */
+/*
+ * Copyright the Collabora Office contributors.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
+module org { module collaboraoffice { module sheet {
+
+/** Failure reason, longer failure details, and output reported by a volatile add-in result. */
+struct VolatileResultDetail
+{
+    /** Why the current value is an error; empty while the result is pending or when it is no
+        error. */
+    string Reason;
+
+    /** A longer description of the failure, for example a stack trace; empty unless Reason is
+        set. */
+    string Details;
+
+    /** What the computation printed or logged, for a finished result; empty otherwise. */
+    string Output;
+};
+
+}; }; };
+
+/* vim:set shiftwidth=4 softtabstop=4 expandtab cinoptions=b1,g0,N-s cinkeys+=0=break: */

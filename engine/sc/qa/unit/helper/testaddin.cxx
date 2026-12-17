@@ -14,8 +14,10 @@
 #include <addincol.hxx>
 #include <global.hxx>
 
+#include <com/sun/star/lang/IllegalArgumentException.hpp>
 #include <com/sun/star/lang/XMultiServiceFactory.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
+#include <com/sun/star/sheet/ResultEvent.hpp>
 #include <comphelper/processfactory.hxx>
 #include <cppuhelper/supportsservice.hxx>
 #include <cppuhelper/weak.hxx>
@@ -60,6 +62,56 @@ public:
 private:
     rtl::Reference<TestAddIn> mxAddIn;
 };
+}
+
+TestVolatileResult::TestVolatileResult(
+    cpo::uno::Any aInitialValue, org::collaboraoffice::sheet::VolatileResultDetail aDetail)
+    : maCurrent(std::move(aInitialValue))
+    , maDetail(std::move(aDetail))
+{
+}
+
+void TestVolatileResult::finish(cpo::uno::Any aValue,
+                                org::collaboraoffice::sheet::VolatileResultDetail aDetail)
+{
+    maCurrent = std::move(aValue);
+    maDetail = std::move(aDetail);
+    const std::vector<cpo::uno::Reference<css::sheet::XResultListener>> aCopy = maListeners;
+    css::sheet::ResultEvent aEvent;
+    aEvent.Source = cppu::getXWeak(this);
+    aEvent.Value = maCurrent;
+    for (const auto& xListener : aCopy)
+        xListener->modified(aEvent);
+}
+
+void TestVolatileResult::addResultListener(
+    const cpo::uno::Reference<css::sheet::XResultListener>& rListener)
+{
+    if (!rListener.is())
+        return;
+    maListeners.push_back(rListener);
+    css::sheet::ResultEvent aEvent;
+    aEvent.Source = cppu::getXWeak(this);
+    aEvent.Value = maCurrent;
+    rListener->modified(aEvent);
+}
+
+void TestVolatileResult::removeResultListener(
+    const cpo::uno::Reference<css::sheet::XResultListener>& rListener)
+{
+    std::erase(maListeners, rListener);
+}
+
+bool TestVolatileResult::claim(const css::table::CellAddress& rCell)
+{
+    ++mnClaimCount;
+    maClaimedCells.push_back(rCell);
+    return mbClaimAnswer;
+}
+
+org::collaboraoffice::sheet::VolatileResultDetail TestVolatileResult::getDetail()
+{
+    return maDetail;
 }
 
 TestAddIn::TestAddIn(sal_Int32 nCallCapabilities, sal_Int32 nArrayCapabilities)
@@ -112,11 +164,29 @@ sal_Int32 TestAddIn::getFunctionCapabilities(const OUString& rProgrammaticName)
     return 0;
 }
 
-cpo::uno::Any TestAddIn::callFunction(const OUString&,
+void TestAddIn::setVolatileResult(
+    const cpo::uno::Reference<css::sheet::XVolatileResult>& rResult)
+{
+    mxDefaultResult = rResult;
+}
+
+void TestAddIn::setVolatileResult(
+    const OUString& rKey, const cpo::uno::Reference<css::sheet::XVolatileResult>& rResult)
+{
+    maKeyedResults.insert_or_assign(rKey, rResult);
+}
+
+cpo::uno::Any TestAddIn::callFunction(const OUString& rName,
                                       const cpo::uno::Sequence<cpo::uno::Any>& rArguments)
 {
     ++mnCallCount;
     maLastCallArguments = rArguments;
+    if (mnThrowFromCall > 0 && mnCallCount >= mnThrowFromCall)
+        throw css::lang::IllegalArgumentException();
+    if (const auto it = maKeyedResults.find(rName); it != maKeyedResults.end())
+        return cpo::uno::Any(it->second);
+    if (mxDefaultResult.is())
+        return cpo::uno::Any(mxDefaultResult);
     return cpo::uno::Any(42.0);
 }
 

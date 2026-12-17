@@ -112,6 +112,7 @@ $(eval $(call gb_Library_use_libraries,sc,\
 ))
 
 $(eval $(call gb_Library_add_exception_objects,sc,\
+    sc/source/core/data/addinresultdetail \
     sc/source/core/data/attarray \
     sc/source/core/data/attrib \
     sc/source/core/data/autonamecache \

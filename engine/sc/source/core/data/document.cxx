@@ -91,11 +91,15 @@
 #include <undomanager.hxx>
 
 #include <formula/vectortoken.hxx>
+#include <formula/token.hxx>
+#include <formula/tokenarray.hxx>
+#include <o3tl/string_view.hxx>
 
 #include <limits>
 #include <memory>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 
 #include <comphelper/kit.hxx>
 
@@ -6769,6 +6773,67 @@ void ScDocument::SetSubTotalCellsDirty(const ScRange& rDirtyRange)
     maSubTotalCells.swap(aNewSet); // update the list.
 }
 
+bool ScDocument::CallsAddIn(const ScFormulaCell& rCell, std::u16string_view rService)
+{
+    if (rService.empty())
+        return false;
+    // Walking RPNTokens also catches calls hidden inside defined names.
+    const ScTokenArray* pCode = rCell.GetCode();
+    if (!pCode)
+        return false;
+    for (const formula::FormulaToken* pToken : pCode->RPNTokens())
+    {
+        if (pToken->GetType() != formula::svExternal)
+            continue;
+        const std::u16string_view aExt
+            = static_cast<const formula::FormulaExternalToken*>(pToken)->GetExternal();
+        if (aExt.size() > rService.size() && aExt[rService.size()] == '.'
+            && o3tl::matchIgnoreAsciiCase(aExt, rService))
+            return true;
+    }
+    return false;
+}
+
+std::vector<ScAddress> ScDocument::GetAddInCellPositions(SCTAB nTab, std::u16string_view rService)
+{
+    std::vector<ScAddress> aCells;
+    if (rService.empty())
+        return aCells;
+    SCCOL nEndCol = 0;
+    SCROW nEndRow = 0;
+    if (!GetCellArea(nTab, nEndCol, nEndRow))
+        return aCells;
+    ScCellIterator aIter(*this, ScRange(0, 0, nTab, nEndCol, nEndRow, nTab));
+    for (bool bHas = aIter.first(); bHas; bHas = aIter.next())
+    {
+        if (aIter.getType() != CELLTYPE_FORMULA)
+            continue;
+        const ScFormulaCell* pCell = aIter.getFormulaCell();
+        if (pCell && CallsAddIn(*pCell, rService))
+            aCells.push_back(aIter.GetPos());
+    }
+    return aCells;
+}
+
+bool ScDocument::SetAddInCellsDirty(std::u16string_view rService)
+{
+    if (rService.empty())
+        return false;
+    std::vector<ScAddress> aCells;
+    for (SCTAB nTab = 0; nTab < GetTableCount(); ++nTab)
+    {
+        std::vector<ScAddress> aSheetCells = GetAddInCellPositions(nTab, rService);
+        aCells.insert(aCells.end(), aSheetCells.begin(), aSheetCells.end());
+    }
+    // Collect first, then mark dirty: SetDirty() broadcasts and may disturb sheet iteration.
+    for (const ScAddress& rPos : aCells)
+    {
+        if (ScFormulaCell* pCell = GetFormulaCell(rPos))
+            pCell->SetDirty();
+    }
+    return !aCells.empty();
+}
+
 sal_uInt16 ScDocument::GetTextWidth( const ScAddress& rPos ) const
 {
     SCTAB nTab = rPos.Tab();
@@ -7303,6 +7368,10 @@ void ScDocument::MergeContextBackIntoNonThreadedContext(ScInterpreterContext& th
         maInterpreterContext.maDelayedSetNumberFormat.end(),
         std::make_move_iterator(threadedContext.maDelayedSetNumberFormat.begin()),
         std::make_move_iterator(threadedContext.maDelayedSetNumberFormat.end()));
+    maInterpreterContext.maDelayedClearAddInResultDetails.insert(
+        maInterpreterContext.maDelayedClearAddInResultDetails.end(),
+        threadedContext.maDelayedClearAddInResultDetails.begin(),
+        threadedContext.maDelayedClearAddInResultDetails.end());
     // lookup cache is now only in pooled ScInterpreterContext's
     threadedContext.MergeDefaultFormatKeys(*GetFormatTable());
 }

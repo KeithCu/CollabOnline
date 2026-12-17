@@ -38,6 +38,13 @@ struct DelayedSetNumberFormat
     sal_uInt32 mnNumberFormat;
 };
 
+// Queued by a calculation thread to clear a cell's add-in result detail on the main thread.
+struct DelayedClearAddInResultDetail
+{
+    SCCOL mCol;
+    SCROW mRow;
+};
+
 struct ScInterpreterContext
 {
     const ScDocument* mpDoc;
@@ -48,6 +55,7 @@ struct ScInterpreterContext
     // since destroying a Graphic can touch the non-thread-safe VCL scheduler.
     // This follows the same approach as maDelayedSetNumberFormat.
     std::vector<formula::FormulaConstTokenRef> maDelayedReleaseImages;
+    std::vector<DelayedClearAddInResultDetail> maDelayedClearAddInResultDetails;
     std::unique_ptr<ScLookupCacheMap> mxScLookupCache; // cache for lookups like VLOOKUP and MATCH
     // Allocation cache for "aConditions" array in ScInterpreter::IterateParameterIfs()
     // This is populated/used only when formula-group threading is enabled.

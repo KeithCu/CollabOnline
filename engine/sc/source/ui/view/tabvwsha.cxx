@@ -106,6 +106,14 @@ bool ScTabViewShell::GetFunction( OUString& rFuncStr, FormulaError nErrCode )
         if (nErrCode != FormulaError::NONE)
         {
             rFuncStr = ScGlobal::GetLongErrorString(nErrCode);
+            // Append the reported reason after the error for failed volatile add-in calls.
+            const ScDocument& rDoc = rViewData.GetDocument();
+            if (const ScFormulaCell* pCell = rDoc.GetFormulaCell(rViewData.GetCurPos()))
+            {
+                const OUString aLine = rDoc.GetAddInErrorLine(*pCell, nErrCode);
+                if (!aLine.isEmpty())
+                    rFuncStr = ScGlobal::GetErrorString(nErrCode) + ": " + aLine;
+            }
             return true;
         }
 

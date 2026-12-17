@@ -67,6 +67,7 @@
 #include <dpobject.hxx>
 #include <seltrans.hxx>
 #include <fillinfo.hxx>
+#include <formulacell.hxx>
 #include <rangeutl.hxx>
 #include <client.hxx>
 #include <tabprotection.hxx>
@@ -2855,6 +2856,14 @@ void ScTabView::UpdateFormulas(SCCOL nStartCol, SCROW nStartRow, SCCOL nEndCol, 
     //  if in edit mode, adjust edit view area because widths/heights may have changed
     if ( aViewData.HasEditView( aViewData.GetActivePart() ) )
         UpdateEditView();
+
+    // Refresh input line, error help, and status bar when the cursor cell changed or when
+    // no formula remains where an error was shown. Skip while editing the cell.
+    const ScFormulaCell* pCell = aViewData.GetDocument().GetFormulaCell(aViewData.GetCurPos());
+    const ScInputHandler* pHdl = ScModule::get()->GetInputHdl(aViewData.GetViewShell());
+    const bool bRefresh = pCell ? pCell->IsChanged() : (pHdl && pHdl->IsCellFormulaErrorSent());
+    if (bRefresh && !aViewData.HasEditView(aViewData.GetActivePart()))
+        aViewData.GetViewShell()->UpdateInputHandler(true, false);
 }
 
 //  PaintArea - repaint block

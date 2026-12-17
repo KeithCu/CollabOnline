@@ -26,6 +26,7 @@
 #include "patattr.hxx"
 #include <sal/types.h>
 #include "scdllapi.h"
+#include "addinresultdetail.hxx"
 #include "interpretercontext.hxx"
 #include "rangelst.hxx"
 #include "rangenam.hxx"
@@ -625,6 +626,10 @@ private:
     // Enters, resizes and tracks the array formulas.
     std::unique_ptr<sc::MatrixFormulas> mpMatrixFormulas;
 
+    // In-memory failure detail and output from volatile add-in results.
+    // A cell flags its entry, clones copy it, and ~ScFormulaCell erases it.
+    std::unordered_map<const ScFormulaCell*, ScAddInResultDetail> maAddInResultDetails;
+
     bool mbEmbedFonts : 1;
     bool mbEmbedUsedFontsOnly : 1;
     bool mbEmbedFontScriptLatin : 1;
@@ -967,6 +972,36 @@ public:
 
     sc::MatrixFormulas& GetMatrixFormulas() { return *mpMatrixFormulas; }
     const sc::MatrixFormulas& GetMatrixFormulas() const { return *mpMatrixFormulas; }
+
+    /// Store aDetail for rCell, clearing the entry if neither a valid reason/error nor aOutput is
+    /// set. Keep reason/details/error only when aReason is non-empty and nError is not NONE.
+    /// Return true if the entry changed.
+    SC_DLLPUBLIC bool SetAddInResultDetail(ScFormulaCell& rCell, ScAddInResultDetail aDetail);
+    /// Erase any stored add-in result detail for rCell. Return true if present.
+    SC_DLLPUBLIC bool ClearAddInResultDetail(ScFormulaCell& rCell);
+    /// Copy rCell's add-in result detail to its clone rClone in this document.
+    void CopyAddInResultDetail(const ScFormulaCell& rCell, ScFormulaCell& rClone);
+    const std::unordered_map<const ScFormulaCell*, ScAddInResultDetail>&
+    GetAddInResultDetails() const
+    {
+        return maAddInResultDetails;
+    }
+    /// Return the sanitized first line of rCell's stored reason (at most 512 UTF-16 units plus
+    /// ellipsis, or 511 plus ellipsis when a surrogate pair straddles the cap) when nErr matches
+    /// the stored non-NONE error and sheet protection does not hide the formula or cell, or empty
+    /// otherwise.
+    SC_DLLPUBLIC OUString GetAddInErrorLine(const ScFormulaCell& rCell, FormulaError nErr) const;
+    /// Return rCell's stored error details (sanitized, keeping LF and tab), or empty if none or
+    /// hidden by sheet protection.
+    SC_DLLPUBLIC OUString GetAddInErrorDetails(const ScFormulaCell& rCell) const;
+    /// Return rCell's stored output, sanitized and protection-checked like GetAddInErrorDetails.
+    SC_DLLPUBLIC OUString GetAddInOutput(const ScFormulaCell& rCell) const;
+    /// Test whether rCell's RPN calls a function from add-in service rService.
+    /// Defined names expand into the RPN.
+    SC_DLLPUBLIC static bool CallsAddIn(const ScFormulaCell& rCell, std::u16string_view rService);
+    /// Collect positions on sheet nTab, ordered by column, of formula cells calling rService.
+    SC_DLLPUBLIC std::vector<ScAddress> GetAddInCellPositions(SCTAB nTab,
+                                                              std::u16string_view rService);
 
     SC_DLLPUBLIC bool                  HasPivotTable() const;
     SC_DLLPUBLIC ScDPCollection*       GetDPCollection();
@@ -2644,6 +2679,10 @@ public:
      *                     recalculated.
      */
     SC_DLLPUBLIC void   CalcFormulaTree( bool bOnlyForced = false, bool bProgressBar = true, bool bSetAllDirty = true );
+    /** Mark dirty only formula cells across all sheets that call add-in service rService.
+     *  A subsequent CalcFormulaTree( false, false, false ) then recalculates only them and
+     *  their dependents. Return true if any cells matched. */
+    SC_DLLPUBLIC bool   SetAddInCellsDirty(std::u16string_view rService);
     void                ClearFormulaTree();
     void                AppendToFormulaTrack( ScFormulaCell* pCell );
     void                RemoveFromFormulaTrack( ScFormulaCell* pCell );

@@ -1,0 +1,30 @@
+/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4; fill-column: 100 -*- */
+/*
+ * Copyright the Collabora Office contributors.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
+module org { module collaboraoffice { module sheet {
+
+/** Optional interface on a com.sun.star.sheet.XVolatileResult. Calc calls claim() once per
+    evaluation of a document cell whose own formula uses the result, right after the call that
+    returned it and before Calc listens to it or reads it. Returning true means the cell took this
+    finished result already: Calc then makes the same add-in call again, as it would for a
+    synchronous function. Listeners hear of the rerun later, never during the call. While the cell
+    still waits for one of its results, Calc claims each result once at the end of the evaluation
+    in which every result has a value, and a true answer then starts no rerun. A conditional
+    format, validation or LAMBDA body, multiple operations, and iterative calculation do not claim.
+ */
+interface XVolatileResultClaim : cpo::uno::XInterface
+{
+    boolean claim( [in] com::sun::star::table::CellAddress Cell );
+};
+
+}; }; };
+
+/* vim:set shiftwidth=4 softtabstop=4 expandtab cinoptions=b1,g0,N-s cinkeys+=0=break: */

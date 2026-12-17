@@ -45,8 +45,12 @@
 #include <com/sun/star/table/XCellRange.hpp>
 #include <com/sun/star/script/XInvocation.hpp>
 #include <com/sun/star/sheet/XSheetCellRange.hpp>
+#include <com/sun/star/sheet/XVolatileResult.hpp>
+#include <org/collaboraoffice/sheet/VolatileResultDetail.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultDetail.hpp>
 
 #include <global.hxx>
+#include <recursionhelper.hxx>
 #include <dbdata.hxx>
 #include <brdcst.hxx>
 #include <formulacell.hxx>
@@ -3492,7 +3496,43 @@ void ScInterpreter::ScExternal()
         {
             aCall.ExecuteCall();
 
-            if ( aCall.HasVarRes() )                        // handle async functions
+            // Claim each volatile result once for a document cell's own formula before listening,
+            // excluding conditional formats, validations, LAMBDA bodies, table ops, and iteration.
+            // Rerun if claim() is true. Settling skips reruns and defers claims to Interpret().
+            if (aCall.HasVarRes() && pMyFormulaCell && pArr == pMyFormulaCell->GetCode()
+                && mrDoc.GetFormulaCell(pMyFormulaCell->aPos) == pMyFormulaCell
+                && !mrDoc.IsInInterpreterTableOp()
+                && !mrDoc.GetRecursionHelper().IsDoingIteration())
+            {
+                const uno::Reference<org::collaboraoffice::sheet::XVolatileResultClaim> xClaim(
+                    aCall.GetVarRes(), uno::UNO_QUERY);
+                if (xClaim.is()
+                    && std::find(maClaimedResults.begin(), maClaimedResults.end(), xClaim)
+                           == maClaimedResults.end())
+                {
+                    maClaimedResults.push_back(xClaim);
+                    if (!mbSettlingAsyncResult)
+                    {
+                        const ScAddress& rCellPos = pMyFormulaCell->aPos;
+                        bool bRerun = false;
+                        try
+                        {
+                            bRerun = xClaim->claim(table::CellAddress(
+                                rCellPos.Tab(), rCellPos.Col(), rCellPos.Row()));
+                        }
+                        catch (const cpo::uno::Exception&)
+                        {
+                        }
+                        if (bRerun)
+                            aCall.ExecuteCall();
+                    }
+                }
+            }
+
+            ScAddInResultDetail aAddInDetail;
+
+            // Handle async functions only when the call (or its rerun) succeeded.
+            if (aCall.GetErrCode() == FormulaError::NONE && aCall.HasVarRes())
             {
                 pArr->AddRecalcMode( ScRecalcMode::ONLOAD_LENIENT );
                 uno::Reference<sheet::XVolatileResult> xRes = aCall.GetVarRes();
@@ -3521,6 +3561,33 @@ void ScInterpreter::ScExternal()
                 }
 
                 aCall.SetResult( pLis->GetResult() );       // use result from async
+
+                const FormulaError nResultError = aCall.GetErrCode() != FormulaError::NONE
+                    ? aCall.GetErrCode()
+                    : (!aCall.HasMatrix() && !aCall.HasString() && !aCall.HasGraphic()
+                           ? GetDoubleErrorValue(aCall.GetValue()) : FormulaError::NONE);
+                // Track pending Busy results, even if the formula catches them.
+                if (nResultError == FormulaError::Busy)
+                    mbAsyncResultPending = true;
+
+                // Read detail and output from xRes (SetResult above clears aCall.xVarRes).
+                const uno::Reference<org::collaboraoffice::sheet::XVolatileResultDetail> xDetail(
+                    xRes, uno::UNO_QUERY);
+                if (xDetail.is())
+                {
+                    try
+                    {
+                        org::collaboraoffice::sheet::VolatileResultDetail aDetail
+                            = xDetail->getDetail();
+                        moAddInOutput = aDetail.Output;
+                        if (!aDetail.Reason.isEmpty() && nResultError != FormulaError::NONE)
+                            aAddInDetail = { std::move(aDetail.Reason), std::move(aDetail.Details),
+                                             nResultError, std::move(aDetail.Output) };
+                    }
+                    catch (const cpo::uno::Exception&)
+                    {
+                    }
+                }
 
                 if (bTemporaryListener)
                 {
@@ -3557,6 +3624,9 @@ void ScInterpreter::ScExternal()
             {
                 PushDouble( aCall.GetValue() );
             }
+            // Attach this call's failure detail to the pushed token.
+            if (aAddInDetail.nError != FormulaError::NONE)
+                maAddInDetails.push_back({ sp, std::move(aAddInDetail) });
         }
         else                // error...
             PushError( GetError());
@@ -3834,6 +3904,11 @@ ScInterpreter::ScInterpreter( ScFormulaCell* pCell, ScDocument& rDoc, ScInterpre
     }
     else
         bMatrixFormula = false;
+
+    // Read the previous evaluation's state before ScFormulaCell overwrites it.
+    // Busy or a pending caught call means the cell is settling.
+    mbSettlingAsyncResult
+        = pCell && (pCell->GetRawError() == FormulaError::Busy || pCell->IsAsyncResultPending());
 }
 
 ScInterpreter::~ScInterpreter()
@@ -3861,6 +3936,22 @@ void ScInterpreter::Init( ScFormulaCell* pCell, const ScAddress& rPos, ScTokenAr
     mnStringNoValueError = FormulaError::NoValue;
     mnSubTotalFlags = SubtotalFlags::NONE;
     cPar = 0;
+    mbAsyncResultPending = false;
+    mbSettlingAsyncResult
+        = pCell && (pCell->GetRawError() == FormulaError::Busy || pCell->IsAsyncResultPending());
+    maAddInDetails.clear();
+    moAddInOutput.reset();
+    maClaimedResults.clear();
+}
+
+const ScAddInResultDetail* ScInterpreter::GetAddInErrorDetail(FormulaError nErr) const
+{
+    if (nErr == FormulaError::NONE)
+        return nullptr;
+    const auto it = std::find_if(maAddInDetails.rbegin(), maAddInDetails.rend(),
+                                 [nErr](const AddInDetailEntry& rEntry)
+                                 { return rEntry.aDetail.nError == nErr; });
+    return it == maAddInDetails.rend() ? nullptr : &it->aDetail;
 }
 
 void ScInterpreter::DropTokenCaches()
@@ -4589,6 +4680,9 @@ StackVar ScInterpreter::Interpret()
                 Pop();
             PushTokenRef( xLocalResult );
         }
+        // Clamp tracked error depths to sp after opcodes that consumed those stack slots.
+        for (AddInDetailEntry& rEntry : maAddInDetails)
+            rEntry.nDepth = std::min(rEntry.nDepth, sp);
 
         bool bGotResult;
         do
@@ -4878,6 +4972,29 @@ StackVar ScInterpreter::Interpret()
         // Results are immutable in case they would be reused as input for new
         // interpreters.
         static_cast<const ScMatrixToken*>(xResult.get())->GetMatrix()->SetImmutable();
+
+    // Record deferred claims once a settling evaluation finishes with no pending or Busy result.
+    // Ignore the return value: the next recalculation will rerun all calls together.
+    if (mbSettlingAsyncResult && pMyFormulaCell && !maClaimedResults.empty()
+        && !mbAsyncResultPending
+        && !(eType == svError
+             && static_cast<const FormulaErrorToken*>(xResult.get())->GetError()
+                    == FormulaError::Busy))
+    {
+        const ScAddress& rCellPos = pMyFormulaCell->aPos;
+        const table::CellAddress aCell(rCellPos.Tab(), rCellPos.Col(), rCellPos.Row());
+        for (const auto& xClaim : maClaimedResults)
+        {
+            try
+            {
+                xClaim->claim(aCell);
+            }
+            catch (const cpo::uno::Exception&)
+            {
+            }
+        }
+    }
+
     return eType;
 }
 

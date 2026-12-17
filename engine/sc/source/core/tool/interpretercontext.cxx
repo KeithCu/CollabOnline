@@ -111,6 +111,7 @@ void ScInterpreterContext::Cleanup()
     maConditions.clear();
     maDelayedSetNumberFormat.clear();
     maDelayedReleaseImages.clear();
+    maDelayedClearAddInResultDetails.clear();
     ResetTokens();
 }
 

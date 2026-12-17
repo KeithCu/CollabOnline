@@ -440,6 +440,11 @@ void ScDocument::HandleStuffAfterParallelCalculation( SCCOL nColStart, SCCOL nCo
     for( const DelayedSetNumberFormat& data : GetNonThreadedContext().maDelayedSetNumberFormat)
         SetNumberFormat( ScAddress( data.mCol, data.mRow, nTab ), data.mnNumberFormat );
     GetNonThreadedContext().maDelayedSetNumberFormat.clear();
+    for (const DelayedClearAddInResultDetail& data :
+         GetNonThreadedContext().maDelayedClearAddInResultDetails)
+        if (ScFormulaCell* pCell = GetFormulaCell(ScAddress(data.mCol, data.mRow, nTab)))
+            ClearAddInResultDetail(*pCell);
+    GetNonThreadedContext().maDelayedClearAddInResultDetails.clear();
 
     ScTable* pTab = FetchTable(nTab);
     if (!pTab)
