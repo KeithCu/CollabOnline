@@ -2,9 +2,10 @@
 
 Thin C++ Calc AddIn that returns `XVolatileResult` with the interim error `FormulaError::Busy`
 (shown as **`#BUSY!`**), then queues dumb JSON for the Online kit, which sends it to a remote Python
-compute service. Without a kit that brokers =PY() (it sets `COOL_PYTHON_COMPUTE`; not on
-desktop, mobile, or an Online built without `--enable-python-compute`) the cell is
-`#DISABLED` at once and nothing is queued.
+compute service. Without a kit that brokers =PY() with `security.python_compute.enable` on
+(the kit sets `COOL_PYTHON_COMPUTE`; not with the feature off, on desktop, mobile, or an
+Online built without `--enable-python-compute`) the cell is `#DISABLED` at once and nothing
+is queued.
 
 ## Files
 
@@ -46,14 +47,14 @@ wakeup, which just queues a poll callback. `take_requests` moves the outbox out 
 **Identity:** Same `(code, data)` returns the **same** `XVolatileResult` (AddIn.idl). A cache hit
 does not queue a new request. Cache keys are SHA-256 of the request JSON with a fixed id.
 
-**Cache entries** are `{weak volatile, Pending|Ok|Error, retryAfter}`. Results and errors raised by
-the user's code, the `#DISABLED` reply, and replies that cannot be parsed, are cached like `Ok`
-(change the args to retry). Transient errors (coolwsd marks them `"transient":true`, such as
-transport, timeout or too large) become `Error` with `retryAfter = now + 30 s` (`kRetryAfterMs`):
-the next recalc after that sends again, so there is no retry storm. Entries are never erased on
-error. A pending entry's key is never reused (its volatile is
-held and its state is not `Error`). Each time the cache has doubled, lapsed entries are pruned; live
-ones are never evicted. Calc's `ScAddInListener` keeps volatiles alive until the document closes.
+**Cache entries** are `{weak volatile, Pending|Ok|Error, retryAfter}`. Results, errors raised by
+the user's code, and replies that cannot be parsed, are cached like `Ok` (change the args to retry).
+Transient errors (coolwsd marks them `"transient":true`, such as transport, timeout or too large)
+become `Error` with `retryAfter = now + 30 s` (`kRetryAfterMs`): the next recalc after that sends
+again, so there is no retry storm. Entries are never erased on error. A pending entry's key is
+never reused (its volatile is held and its state is not `Error`). Each time the cache has doubled,
+lapsed entries are pruned; live ones are never evicted. Calc's `ScAddInListener` keeps volatiles
+alive until the document closes.
 
 **Limits:** one admin setting, `security.python_compute.max_payload_bytes` (default 16 MiB, also
 for 0 or less; passed in by the kit), scales them all. A request over it is `#VALUE!` at once
@@ -70,7 +71,7 @@ memory: past 64 × `max_payload_bytes`, at least 1 GiB, of pending request JSON 
 |---------|------|
 | Timeout / transient wsd error | `#VALUE!` (retried after 30 s) |
 | Service `status=error` / bad or missing JSON result | `#VALUE!` |
-| Disabled by coolwsd | `#DISABLED` string |
+| Feature off in the kit's coolwsd.xml | `#DISABLED` string, nothing sent |
 | No Online kit (desktop) | `#DISABLED` string |
 | Over the held-bytes backstop | `#N/A` (retried after 30 s) |
 | Interim pending | `FormulaError::Busy`, shown as `#BUSY!` |

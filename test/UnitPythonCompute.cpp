@@ -45,7 +45,7 @@ public:
     enum class Scenario
     {
         Load, ///< a saved =PY() cell is computed on load
-        Disabled, ///< disabled in coolwsd.xml: no POST, #DISABLED
+        Disabled, ///< off in coolwsd.xml, kit forked with it on: wsd refuses, no POST, #VALUE!
         TooLarge, ///< request over max_payload_bytes: no POST, #VALUE!
         CloseMidFlight, ///< the doc closes while POSTs are open: the broker goes promptly
         QueueFifo, ///< past 8 in flight requests wait, unrefused, and are sent in order
@@ -368,7 +368,7 @@ public:
                 _expect.emplace_back("A1", "1");
                 break;
             case Scenario::Disabled:
-                enterPy(0, "A1", "result=1", "#DISABLED");
+                enterPy(0, "A1", "result=1", "#VALUE!");
                 break;
             case Scenario::TooLarge:
                 enterPy(0, "A1", "result=1", "#VALUE!");
@@ -549,6 +549,7 @@ public:
 UnitBase** unit_create_wsd_multi(void)
 {
     using S = UnitPythonCompute::Scenario;
+    // Load first: forkit keeps Load's config, and Disabled needs a kit forked with enable on.
     return new UnitBase*[10]{ new UnitPythonCompute(S::Load),
                               new UnitPythonCompute(S::Disabled),
                               new UnitPythonCompute(S::TooLarge),

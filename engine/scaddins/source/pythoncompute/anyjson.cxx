@@ -572,17 +572,10 @@ co::pythoncompute::ResultKind co::pythoncompute::jsonResultToAny(std::string_vie
             rError = aReply.getError();
         else
             rError = u"Python compute error"_ustr;
-        // Admin-off path from coolwsd — show a clear cell marker (like #BUSY!),
-        // not opaque #VALUE!, so operators can see the feature flag without logs.
-        const bool bDisabled = rError == u"Python compute is disabled";
-        if (bDisabled)
-            rOut <<= u"#DISABLED"_ustr;
-        else
-            rOut = makeFormulaErrorAny(FormulaError::NoValue);
-        // Retry errors the reply marks transient, except #DISABLED.
+        rOut = makeFormulaErrorAny(FormulaError::NoValue);
+        // Retry errors the reply marks transient.
         // Errors from user code are not marked transient and stay final.
-        return (!bDisabled && aReply.isTransient()) ? ResultKind::TransientError
-                                                    : ResultKind::ServiceError;
+        return aReply.isTransient() ? ResultKind::TransientError : ResultKind::ServiceError;
     }
 
     if (!aReply.getResult())

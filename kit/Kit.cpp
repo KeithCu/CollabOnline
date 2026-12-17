@@ -5304,8 +5304,11 @@ void lokit_main(
         }
 
 #if PYTHON_COMPUTE_ENABLED
-        // Tells the Calc =PY() AddIn that this kit takes its requests (else: #DISABLED).
-        ::setenv("COOL_PYTHON_COMPUTE", "1", 1);
+        // Tells the Calc =PY() AddIn that this kit takes its requests. Only with
+        // security.python_compute.enable on; without it the AddIn answers #DISABLED and queues
+        // nothing.
+        if (ConfigUtil::getBool("security.python_compute.enable", false))
+            ::setenv("COOL_PYTHON_COMPUTE", "1", 1);
 #endif
 
         LOG_DBG("Initializing COKit with instdir [" << instdir_path << "] and userdir ["

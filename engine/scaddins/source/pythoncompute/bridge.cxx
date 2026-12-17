@@ -451,8 +451,9 @@ VolRef startCompute(const OUString& sCode, const cpo::uno::Sequence<cpo::uno::An
         s.aCache.erase(itCache); // lapsed, or a transient error whose window passed
     }
 
-    // Only a kit built to broker =PY() sets this (before any load); without it (desktop,
-    // mobile, Online built without python compute) a request would stay #BUSY! forever.
+    // Only a kit built to broker =PY() with security.python_compute.enable on sets this
+    // (before any load); without it (feature off, desktop, mobile, Online built without python
+    // compute) a request would stay #BUSY! forever.
     if (!std::getenv("COOL_PYTHON_COMPUTE"))
         return finishedResult(s, cacheKey, cpo::uno::Any(u"#DISABLED"_ustr), CacheEntry::State::Ok);
 

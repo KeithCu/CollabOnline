@@ -186,7 +186,8 @@ protected:
     cpo::uno::Reference<css::sheet::XAddIn> mxAddIn;
 };
 
-/// The Online kit sets COOL_PYTHON_COMPUTE when it brokers =PY() (kit/Kit.cpp).
+/// The Online kit sets COOL_PYTHON_COMPUTE when it brokers =PY() and
+/// security.python_compute.enable is on (kit/Kit.cpp).
 void setKitBrokers(bool bOn)
 {
     OUString aName(u"COOL_PYTHON_COMPUTE"_ustr);
@@ -283,7 +284,8 @@ CPPUNIT_TEST_FIXTURE(Test, test_requestFieldsSurviveEscaping)
 
 CPPUNIT_TEST_FIXTURE(Test, test_withoutKitIsDisabled)
 {
-    // Without a brokering kit nothing takes requests: the cell says so at once, nothing queued.
+    // Without a brokering kit, or when the kit's security.python_compute.enable is off,
+    // nothing takes requests: the cell says so at once, nothing queued.
     setKitBrokers(false);
     uno::Reference<sheet::XVolatileResult> xVol;
     CPPUNIT_ASSERT(mxPy->getPy(u"result=desktop"_ustr, {}) >>= xVol);
@@ -489,29 +491,6 @@ CPPUNIT_TEST_FIXTURE(Test, test_transientErrorRetriesAfterWindow)
     CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId2, "\"status\":\"error\",\"error\":\"x\",\"transient\":true")));
     mxPy->getPy(u"result=transient2"_ustr, {});
     CPPUNIT_ASSERT(!takeLastEmitJson().empty());
-}
-
-// A disabled reply should stay cached as #DISABLED even when marked transient and with no
-// retry window.
-CPPUNIT_TEST_FIXTURE(Test, test_disabledReplyIsFinal)
-{
-    pythoncompute_set_retry_ms_for_tests(0);
-    uno::Reference<sheet::XVolatileResult> xVol;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=off"_ustr, {}) >>= xVol);
-    rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
-    xVol->addResultListener(xLis);
-    const OUString sId = takeEmittedId();
-
-    // Deliver a disabled reply that also carries the transient flag.
-    CPPUNIT_ASSERT_EQUAL(1, completeStr(reply(sId, "\"status\":\"error\",\"error\":\"Python "
-                                                   "compute is disabled\",\"transient\":true")));
-    CPPUNIT_ASSERT_EQUAL(u"#DISABLED"_ustr, xLis->last().get<OUString>());
-
-    // Calling again with the same arguments should reuse the cached result without resending.
-    uno::Reference<sheet::XVolatileResult> xAgain;
-    CPPUNIT_ASSERT(mxPy->getPy(u"result=off"_ustr, {}) >>= xAgain);
-    CPPUNIT_ASSERT_EQUAL(xVol.get(), xAgain.get());
-    CPPUNIT_ASSERT(takeLastEmitJson().empty());
 }
 
 CPPUNIT_TEST_FIXTURE(Test, test_completeWithValidIdButMalformedResult)
@@ -1332,7 +1311,7 @@ CPPUNIT_TEST_FIXTURE(Test, test_replyIdIsTopLevelString)
     }
 }
 
-// Error replies should be classified by their error text and transient flag.
+// Error replies should be classified by their transient flag alone.
 CPPUNIT_TEST_FIXTURE(Test, test_jsonErrorReplyKind)
 {
     using co::pythoncompute::jsonResultToAny;
@@ -1348,24 +1327,16 @@ CPPUNIT_TEST_FIXTURE(Test, test_jsonErrorReplyKind)
     CPPUNIT_ASSERT(aOut >>= fErr);
     CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fErr));
 
-    // A disabled reply should be deterministic and show the literal text #DISABLED.
-    CPPUNIT_ASSERT_EQUAL(
-        ResultKind::ServiceError,
-        jsonResultToAny(errorReply("1", "Python compute is disabled"), aOut, sErr));
-    CPPUNIT_ASSERT_EQUAL(u"Python compute is disabled"_ustr, sErr);
-    OUString sDisabled;
-    CPPUNIT_ASSERT(aOut >>= sDisabled);
-    CPPUNIT_ASSERT_EQUAL(u"#DISABLED"_ustr, sDisabled);
-
-    // A disabled reply marked transient should still be deterministic and show #DISABLED.
+    // A disabled reply marked transient should be retried like any transient error and show
+    // #VALUE!.
+    fErr = 0.0;
     aOut.clear();
-    sDisabled.clear();
     CPPUNIT_ASSERT_EQUAL(
-        ResultKind::ServiceError,
+        ResultKind::TransientError,
         jsonResultToAny(errorReply("1", "Python compute is disabled", true), aOut, sErr));
     CPPUNIT_ASSERT_EQUAL(u"Python compute is disabled"_ustr, sErr);
-    CPPUNIT_ASSERT(aOut >>= sDisabled);
-    CPPUNIT_ASSERT_EQUAL(u"#DISABLED"_ustr, sDisabled);
+    CPPUNIT_ASSERT(aOut >>= fErr);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoValue, GetDoubleErrorValue(fErr));
 
     // Any other error marked transient should be retried and show #VALUE!.
     fErr = 0.0;
