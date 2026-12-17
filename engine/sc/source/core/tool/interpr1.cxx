@@ -14269,6 +14269,9 @@ void ScInterpreter::ScErrorType_ODF()
         case FormulaError::NotAvailable :       // #N/A
             nErrType = 7;
             break;
+        case FormulaError::Blocked :            // #BLOCKED!
+            nErrType = 11;
+            break;
         case FormulaError::Calculation :        // #CALC!
             nErrType = 14;
             break;

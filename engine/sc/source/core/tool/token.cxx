@@ -5480,6 +5480,9 @@ void appendTokenByType( ScSheetLimits& rLimits, sc::TokenStringContext& rCxt, OU
                 case FormulaError::Calculation:
                     eOpErr = ocErrCalculation;
                 break;
+                case FormulaError::Blocked:
+                    eOpErr = ocErrBlocked;
+                break;
                 case FormulaError::NoCode:
                 default:
                     eOpErr = ocErrNull;

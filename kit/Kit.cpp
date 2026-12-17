@@ -5305,8 +5305,8 @@ void lokit_main(
 
 #if PYTHON_COMPUTE_ENABLED
         // Tells the Calc =PY() AddIn that this kit takes its requests. Only with
-        // security.python_compute.enable on; without it the AddIn answers #DISABLED and queues
-        // nothing.
+        // security.python_compute.enable on; without it the AddIn answers the Blocked error
+        // (#BLOCKED!) and queues nothing.
         if (ConfigUtil::getBool("security.python_compute.enable", false))
             ::setenv("COOL_PYTHON_COMPUTE", "1", 1);
 #endif

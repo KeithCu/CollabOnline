@@ -676,6 +676,7 @@ sal_Int32 XclXmlUtils::GetRichValueErrorType( FormulaError nScErrCode )
     switch( nScErrCode )
     {
         case FormulaError::Spill:       return 8;
+        case FormulaError::Blocked:     return 10;
         case FormulaError::Calculation: return 13;
         default:                        return -1;
     }

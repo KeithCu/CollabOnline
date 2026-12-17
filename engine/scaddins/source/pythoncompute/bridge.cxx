@@ -455,7 +455,8 @@ VolRef startCompute(const OUString& sCode, const cpo::uno::Sequence<cpo::uno::An
     // (before any load); without it (feature off, desktop, mobile, Online built without python
     // compute) a request would stay #BUSY! forever.
     if (!std::getenv("COOL_PYTHON_COMPUTE"))
-        return finishedResult(s, cacheKey, cpo::uno::Any(u"#DISABLED"_ustr), CacheEntry::State::Ok);
+        return finishedResult(s, cacheKey, makeFormulaErrorAny(FormulaError::Blocked),
+                              CacheEntry::State::Ok);
 
     // Size-check the exact bytes that are sent (the real id is longer than "_"). Transient:
     // the kit may raise the cap after a load-time recalc (non-merged builds).

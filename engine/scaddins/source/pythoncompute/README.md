@@ -4,8 +4,8 @@ Thin C++ Calc AddIn that returns `XVolatileResult` with the interim error `Formu
 (shown as **`#BUSY!`**), then queues dumb JSON for the Online kit, which sends it to a remote Python
 compute service. Without a kit that brokers =PY() with `security.python_compute.enable` on
 (the kit sets `COOL_PYTHON_COMPUTE`; not with the feature off, on desktop, mobile, or an
-Online built without `--enable-python-compute`) the cell is `#DISABLED` at once and nothing
-is queued.
+Online built without `--enable-python-compute`) the cell is `#BLOCKED!` (`FormulaError::Blocked`)
+at once and nothing is queued.
 
 ## Files
 
@@ -71,8 +71,8 @@ memory: past 64 × `max_payload_bytes`, at least 1 GiB, of pending request JSON 
 |---------|------|
 | Timeout / transient wsd error | `#VALUE!` (retried after 30 s) |
 | Service `status=error` / bad or missing JSON result | `#VALUE!` |
-| Feature off in the kit's coolwsd.xml | `#DISABLED` string, nothing sent |
-| No Online kit (desktop) | `#DISABLED` string |
+| Feature off in the kit's coolwsd.xml | `FormulaError::Blocked`, shown as `#BLOCKED!`, nothing sent |
+| No Online kit (desktop) | `FormulaError::Blocked`, shown as `#BLOCKED!` |
 | Over the held-bytes backstop | `#N/A` (retried after 30 s) |
 | Interim pending | `FormulaError::Busy`, shown as `#BUSY!` |
 | Plot-not-supported / ok `null` | informational / empty string |

@@ -1545,6 +1545,9 @@ FormulaError FormulaCompiler::GetErrorConstant( const OUString& rName ) const
             case ocErrCalculation:
                 nError = FormulaError::Calculation;
                 break;
+            case ocErrBlocked:
+                nError = FormulaError::Blocked;
+                break;
             default:
                 ;   // nothing
         }
@@ -1605,6 +1608,9 @@ void FormulaCompiler::AppendErrorConstant( OUStringBuffer& rBuffer, FormulaError
             break;
         case FormulaError::Calculation:
             eOp = ocErrCalculation;
+            break;
+        case FormulaError::Blocked:
+            eOp = ocErrBlocked;
             break;
         default:
             {

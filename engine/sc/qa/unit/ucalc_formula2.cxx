@@ -8344,12 +8344,22 @@ CPPUNIT_TEST_FIXTURE(TestFormula2, testCalculationErrorConstant)
     sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
     m_pDoc->InsertTab(0, u"Sheet1"_ustr);
 
-    // The #CALC! error can be written in a formula like the other error values, and it is of
-    // error type 14.
+    // The #CALC! and #BLOCKED! errors can be written in a formula like the other error values, and
+    // they are of error types 14 and 11.
     m_pDoc->SetString(ScAddress(0, 0, 0), u"=#CALC!"_ustr);
     CPPUNIT_ASSERT_EQUAL(u"#CALC!"_ustr, m_pDoc->GetString(ScAddress(0, 0, 0)));
     m_pDoc->SetString(ScAddress(0, 1, 0), u"=ERROR.TYPE(#CALC!)"_ustr);
     CPPUNIT_ASSERT_EQUAL(14.0, m_pDoc->GetValue(ScAddress(0, 1, 0)));
+    const ScAddress aA3(0, 2, 0);
+    m_pDoc->SetString(aA3, u"=#BLOCKED!"_ustr);
+    CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, m_pDoc->GetString(aA3));
+    CPPUNIT_ASSERT_EQUAL(u"=#BLOCKED!"_ustr, m_pDoc->GetFormula(aA3.Col(), aA3.Row(), aA3.Tab()));
+    const ScFormulaCell* pBlockedCell = m_pDoc->GetFormulaCell(aA3);
+    CPPUNIT_ASSERT(pBlockedCell);
+    sc::TokenStringContext aCxt(*m_pDoc, formula::FormulaGrammar::GRAM_ENGLISH);
+    CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, pBlockedCell->GetCode()->CreateString(aCxt, aA3));
+    m_pDoc->SetString(ScAddress(0, 3, 0), u"=ERROR.TYPE(#BLOCKED!)"_ustr);
+    CPPUNIT_ASSERT_EQUAL(11.0, m_pDoc->GetValue(ScAddress(0, 3, 0)));
 
     m_pDoc->DeleteTab(0);
 }

@@ -2062,13 +2062,12 @@ CPPUNIT_TEST_FIXTURE(ScExportTest2, testBusyFormulaXLSX)
 CPPUNIT_TEST_FIXTURE(ScExportTest2, testErrorRichValuesRoundtripXLSX)
 {
     // The cells hold #VALUE! without a formula, and the error rich values say which error each
-    // one is: #CALC! in A1, #SPILL! in A2, and #BLOCKED! in A3, which reads as #VALUE!. A4 holds a
-    // plain #DIV/0!.
+    // one is: #CALC! in A1, #SPILL! in A2, and #BLOCKED! in A3. A4 holds a plain #DIV/0!.
     createScDoc("xlsx/error-rich-values.xlsx");
     ScDocument* pDocument = getScDoc();
     CPPUNIT_ASSERT_EQUAL(u"#CALC!"_ustr, pDocument->GetString(ScAddress(0, 0, 0)));
     CPPUNIT_ASSERT_EQUAL(u"#SPILL!"_ustr, pDocument->GetString(ScAddress(0, 1, 0)));
-    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, pDocument->GetString(ScAddress(0, 2, 0)));
+    CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, pDocument->GetString(ScAddress(0, 2, 0)));
     CPPUNIT_ASSERT_EQUAL(u"#DIV/0!"_ustr, pDocument->GetString(ScAddress(0, 3, 0)));
 
     saveAndReload(TestFilter::XLSX);
@@ -2079,7 +2078,8 @@ CPPUNIT_TEST_FIXTURE(ScExportTest2, testErrorRichValuesRoundtripXLSX)
     CPPUNIT_ASSERT(pSheet);
     assertXPath(pSheet, "/x:worksheet/x:sheetData/x:row/x:c[@r='A1']", "vm", u"1");
     assertXPath(pSheet, "/x:worksheet/x:sheetData/x:row/x:c[@r='A2']", "vm", u"2");
-    assertXPathNoAttribute(pSheet, "/x:worksheet/x:sheetData/x:row/x:c[@r='A3']", "vm");
+    assertXPath(pSheet, "/x:worksheet/x:sheetData/x:row/x:c[@r='A3']", "vm", u"3");
+    assertXPathContent(pSheet, "/x:worksheet/x:sheetData/x:row/x:c[@r='A3']/x:v", u"#VALUE!");
     assertXPathNoAttribute(pSheet, "/x:worksheet/x:sheetData/x:row/x:c[@r='A4']", "vm");
 
     xmlDocUniquePtr pStructure = parseExport(u"xl/richData/rdrichvaluestructure.xml"_ustr);
@@ -2090,16 +2090,18 @@ CPPUNIT_TEST_FIXTURE(ScExportTest2, testErrorRichValuesRoundtripXLSX)
 
     xmlDocUniquePtr pValues = parseExport(u"xl/richData/rdrichvalue.xml"_ustr);
     CPPUNIT_ASSERT(pValues);
-    assertXPath(pValues, "/xlrd:rvData/xlrd:rv", 2);
+    assertXPath(pValues, "/xlrd:rvData/xlrd:rv", 3);
     assertXPath(pValues, "/xlrd:rvData/xlrd:rv[1]", "s", u"1");
     assertXPathContent(pValues, "/xlrd:rvData/xlrd:rv[1]/xlrd:v[1]", u"13");
     assertXPath(pValues, "/xlrd:rvData/xlrd:rv[2]", "s", u"0");
     assertXPathContent(pValues, "/xlrd:rvData/xlrd:rv[2]/xlrd:v[2]", u"8");
+    assertXPath(pValues, "/xlrd:rvData/xlrd:rv[3]", "s", u"1");
+    assertXPathContent(pValues, "/xlrd:rvData/xlrd:rv[3]/xlrd:v[1]", u"10");
 
     pDocument = getScDoc();
     CPPUNIT_ASSERT_EQUAL(u"#CALC!"_ustr, pDocument->GetString(ScAddress(0, 0, 0)));
     CPPUNIT_ASSERT_EQUAL(u"#SPILL!"_ustr, pDocument->GetString(ScAddress(0, 1, 0)));
-    CPPUNIT_ASSERT_EQUAL(u"#VALUE!"_ustr, pDocument->GetString(ScAddress(0, 2, 0)));
+    CPPUNIT_ASSERT_EQUAL(u"#BLOCKED!"_ustr, pDocument->GetString(ScAddress(0, 2, 0)));
     CPPUNIT_ASSERT_EQUAL(u"#DIV/0!"_ustr, pDocument->GetString(ScAddress(0, 3, 0)));
 }
 

@@ -350,6 +350,8 @@ OUString ScGlobal::GetErrorString(FormulaError nErr)
             return ScCompiler::GetNativeSymbol(ocErrSpill);
         case FormulaError::Calculation:
             return ScCompiler::GetNativeSymbol(ocErrCalculation);
+        case FormulaError::Blocked:
+            return ScCompiler::GetNativeSymbol(ocErrBlocked);
         case FormulaError::Busy:
             return u"#BUSY!"_ustr;
         default:
@@ -446,6 +448,9 @@ OUString ScGlobal::GetLongErrorString(FormulaError nErr)
         case FormulaError::Calculation:
             pErrNumber = STR_LONG_ERR_CALCULATION;
         break;
+        case FormulaError::Blocked:
+            pErrNumber = STR_LONG_ERR_BLOCKED;
+        break;
         case FormulaError::Busy:
             pErrNumber = STR_LONG_ERR_BUSY;
         break;
@@ -477,6 +482,7 @@ bool ScGlobal::IsValidOOXMLError(FormulaError nErrNumber)
         case FormulaError::NoValue:
         case FormulaError::Spill:
         case FormulaError::Calculation:
+        case FormulaError::Blocked:
             return true;
         default:
             return false;

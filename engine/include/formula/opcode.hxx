@@ -88,40 +88,41 @@ enum OpCode : sal_uInt16
         ocErrNA             = 48,
         ocErrSpill          = 49,
         ocErrCalculation    = 50,
-        ocStopErrors        = 51,
+        ocErrBlocked        = 51,
+        ocStopErrors        = 52,
     // Binary operators
-        ocStartBinaryOperators = 51,
-        ocAdd               = 51,
-        ocSub               = 52,
-        ocMul               = 53,
-        ocDiv               = 54,
-        ocAmpersand         = 55,
-        ocPow               = 56,
-        ocEqual             = 57,
-        ocNotEqual          = 58,
-        ocLess              = 59,
-        ocGreater           = 60,
-        ocLessEqual         = 61,
-        ocGreaterEqual      = 62,
-        ocAnd               = 63,
-        ocOr                = 64,
-        ocIntersect         = 65,
-        ocUnion             = 66,
-        ocRange             = 67,
-        ocCall              = 68,
-        ocStopBinaryOperators = 69,
+        ocStartBinaryOperators = 52,
+        ocAdd               = 52,
+        ocSub               = 53,
+        ocMul               = 54,
+        ocDiv               = 55,
+        ocAmpersand         = 56,
+        ocPow               = 57,
+        ocEqual             = 58,
+        ocNotEqual          = 59,
+        ocLess              = 60,
+        ocGreater           = 61,
+        ocLessEqual         = 62,
+        ocGreaterEqual      = 63,
+        ocAnd               = 64,
+        ocOr                = 65,
+        ocIntersect         = 66,
+        ocUnion             = 67,
+        ocRange             = 68,
+        ocCall              = 69,
+        ocStopBinaryOperators = 70,
 
     /* NOTE: binary and unary operators must be in sequence for compiler! */
 
     // Unary operators
-        ocStartUnaryOperators = 70,
-        ocNegSub            = 70,
+        ocStartUnaryOperators = 71,
+        ocNegSub            = 71,
         // The @ single-value prefix operator (implicit intersection).
-        ocSingleValue       = 71,
+        ocSingleValue       = 72,
         // The # postfix spilled-range operator: A1# expands to the
         // spill range of the dynamic-array formula at A1.
-        ocSpill             = 72,
-        ocStopUnaryOperators = 73,
+        ocSpill             = 73,
+        ocStopUnaryOperators = 74,
 
         ocStartFunction     = 75,
 
@@ -687,6 +688,7 @@ inline std::string OpCodeEnumToString(OpCode eCode)
     case ocErrNA: return "ErrNA";
     case ocErrSpill: return "ErrSpill";
     case ocErrCalculation: return "ErrCalculation";
+    case ocErrBlocked: return "ErrBlocked";
     case ocAdd: return "Add";
     case ocSub: return "Sub";
     case ocMul: return "Mul";

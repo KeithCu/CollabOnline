@@ -285,13 +285,15 @@ CPPUNIT_TEST_FIXTURE(Test, test_requestFieldsSurviveEscaping)
 CPPUNIT_TEST_FIXTURE(Test, test_withoutKitIsDisabled)
 {
     // Without a brokering kit, or when the kit's security.python_compute.enable is off,
-    // nothing takes requests: the cell says so at once, nothing queued.
+    // nothing takes requests: the cell is the Blocked error at once, nothing queued.
     setKitBrokers(false);
     uno::Reference<sheet::XVolatileResult> xVol;
     CPPUNIT_ASSERT(mxPy->getPy(u"result=desktop"_ustr, {}) >>= xVol);
     rtl::Reference<CapturingResultListener> xLis(new CapturingResultListener);
     xVol->addResultListener(xLis);
-    CPPUNIT_ASSERT_EQUAL(u"#DISABLED"_ustr, xLis->last().get<OUString>());
+    double fBlocked = 0;
+    CPPUNIT_ASSERT(xLis->last() >>= fBlocked);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Blocked, GetDoubleErrorValue(fBlocked));
     CPPUNIT_ASSERT_EQUAL(0, pythoncompute_queued_count_for_tests());
 }
 

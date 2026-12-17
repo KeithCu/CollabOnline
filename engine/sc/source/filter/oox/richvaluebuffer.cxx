@@ -114,8 +114,8 @@ OUString RichValueBuffer::getErrorName(sal_Int32 nValueMetadataIndex) const
     // The error type is the ERROR.TYPE number of the error minus one. An error the document does
     // not have reads as #VALUE!, which is also the cell error name the cell holds.
     static constexpr std::u16string_view aErrorNames[] = {
-        u"#NULL!", u"#DIV/0!", u"#VALUE!", u"#REF!", u"#NAME?", u"#NUM!", u"#N/A",
-        u"",       u"#SPILL!", u"",        u"",      u"",       u"",     u"#CALC!",
+        u"#NULL!", u"#DIV/0!", u"#VALUE!", u"#REF!",     u"#NAME?", u"#NUM!", u"#N/A",
+        u"",       u"#SPILL!", u"",        u"#BLOCKED!", u"",       u"",      u"#CALC!",
     };
     const sal_Int32 nErrorType = aErrorType.toInt32();
     if (nErrorType < 0 || o3tl::make_unsigned(nErrorType) >= std::size(aErrorNames)

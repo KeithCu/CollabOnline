@@ -94,6 +94,9 @@ enum class FormulaError : sal_uInt16
 // A calculation step gave a result that the formula can't use, for example an array where a
 // single value belongs. Shown as #CALC!.
     Calculation          = 543,
+// A resource the formula needs cannot be used, for example a feature that the configuration
+// turns off. Shown as #BLOCKED!.
+    Blocked              = 544,
 
 // 1001-1999 are reserved for formula states. A state is not an error of the
 // formula, so functions that test for errors (ISERROR, IFERROR) may treat it
@@ -193,6 +196,7 @@ inline bool isPublishedFormulaError( FormulaError nErr )
         case FormulaError::Spill:
         case FormulaError::NotAFunction:
         case FormulaError::Calculation:
+        case FormulaError::Blocked:
             return true;
 
         case FormulaError::Busy:
