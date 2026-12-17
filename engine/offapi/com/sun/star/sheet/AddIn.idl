@@ -75,6 +75,14 @@ module com {  module sun {  module star {  module sheet {
     can be used to query document settings like
     SpreadsheetDocumentSettings::NullDate.</dd>
 
+    <dt>com::sun::star::table::CellAddress</dt>
+    <dd>for the address of the calling formula cell, filled in by Calc
+    and hidden from the Function Wizard. Only one parameter of this type
+    is allowed in each function. When there is no calling formula cell
+    (function access, the Function Wizard, conditional formatting,
+    validation, or an add-in called inside `LET` or `LAMBDA`), it is set
+    to `(-1, -1, -1)`.</dd>
+
     <dt>`any[]`</dt>
     <dd>for varying parameters. Only the last parameter of a function may
     have this type. It will be filled with the remaining arguments of the

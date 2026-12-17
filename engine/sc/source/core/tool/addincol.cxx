@@ -43,6 +43,7 @@
 #include <com/sun/star/beans/MethodConcept.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
 #include <com/sun/star/beans/PropertyValue.hpp>
+#include <com/sun/star/table/CellAddress.hpp>
 #include <com/sun/star/table/XCellRange.hpp>
 #include <com/sun/star/lang/Locale.hpp>
 #include <com/sun/star/sheet/XCompatibilityNames.hpp>
@@ -79,7 +80,7 @@ ScUnoAddInFuncData::ScUnoAddInFuncData( const OUString& rNam, const OUString& rL
                                         uno::Reference<reflection::XIdlMethod> xFunc,
                                         cpo::uno::Any aO,
                                         sal_Int32 nAC, const ScAddInArgDesc* pAD,
-                                        sal_Int32 nCP ) :
+                                        sal_Int32 nCP, sal_Int32 nCCP ) :
     aOriginalName( rNam ),
     aLocalName( rLoc ),
     aUpperName( rNam ),
@@ -89,6 +90,7 @@ ScUnoAddInFuncData::ScUnoAddInFuncData( const OUString& rNam, const OUString& rL
     aObject(std::move( aO )),
     nArgCount( nAC ),
     nCallerPos( nCP ),
+    nCallerCellPos( nCCP ),
     nCategory( nCat ),
     sHelpId(std::move( sHelp )),
     bCompInitialized( false )
@@ -243,6 +245,11 @@ void ScUnoAddInFuncData::SetArguments( sal_Int32 nNewCount, const ScAddInArgDesc
 void ScUnoAddInFuncData::SetCallerPos( sal_Int32 nNewPos )
 {
     nCallerPos = nNewPos;
+}
+
+void ScUnoAddInFuncData::SetCallerCellPos( sal_Int32 nNewPos )
+{
+    nCallerCellPos = nNewPos;
 }
 
 ScUnoAddInCollection::ScUnoAddInCollection() :
@@ -585,7 +592,7 @@ void ScUnoAddInCollection::ReadConfiguration()
                     aFuncName, aLocalName, aDescription,
                     nCategory, sHelpId,
                     xFunc, aObject,
-                    nVisibleCount, pVisibleArgs.get(), SC_CALLERPOS_NONE );
+                    nVisibleCount, pVisibleArgs.get(), SC_CALLERPOS_NONE, SC_CALLERPOS_NONE );
 
                 pData->SetCompNames( std::move(aCompNames) );
 
@@ -770,10 +777,61 @@ static ScAddInArgumentType lcl_GetArgType( const uno::Reference<reflection::XIdl
     if (IsTypeName( sName, cppu::UnoType<beans::XPropertySet>::get()))
         return SC_ADDINARG_CALLER;
 
+    if (IsTypeName( sName, cppu::UnoType<table::CellAddress>::get()))
+        return SC_ADDINARG_CALLER_CELL;
+
     if (IsTypeName( sName, cppu::UnoType<cpo::uno::Sequence<cpo::uno::Any>>::get() ))
         return SC_ADDINARG_VARARGS;
 
     return SC_ADDINARG_NONE;
+}
+
+namespace
+{
+bool isHiddenArgType(ScAddInArgumentType eType)
+{
+    return eType == SC_ADDINARG_CALLER || eType == SC_ADDINARG_CALLER_CELL;
+}
+
+struct AddInParamLayout
+{
+    bool bValid = true;
+    sal_Int32 nVisibleCount = 0;
+    sal_Int32 nCallerPos = SC_CALLERPOS_NONE;
+    sal_Int32 nCallerCellPos = SC_CALLERPOS_NONE;
+};
+
+AddInParamLayout classifyAddInParams(const cpo::uno::Sequence<reflection::ParamInfo>& rParams)
+{
+    AddInParamLayout aLayout;
+    const sal_Int32 nParamCount = rParams.getLength();
+    const reflection::ParamInfo* pParArr = rParams.getConstArray();
+    for (sal_Int32 nParamPos = 0; nParamPos < nParamCount; ++nParamPos)
+    {
+        if (pParArr[nParamPos].aMode != reflection::ParamMode_IN)
+            aLayout.bValid = false;
+        const ScAddInArgumentType eArgType = lcl_GetArgType(pParArr[nParamPos].aType);
+        if (eArgType == SC_ADDINARG_NONE)
+            aLayout.bValid = false;
+        else if (eArgType == SC_ADDINARG_CALLER)
+        {
+            if (aLayout.nCallerPos != SC_CALLERPOS_NONE)
+                aLayout.bValid = false;
+            else
+                aLayout.nCallerPos = nParamPos;
+        }
+        else if (eArgType == SC_ADDINARG_CALLER_CELL)
+        {
+            if (aLayout.nCallerCellPos != SC_CALLERPOS_NONE)
+                aLayout.bValid = false;
+            else
+                aLayout.nCallerCellPos = nParamPos;
+        }
+        else
+            ++aLayout.nVisibleCount;
+    }
+    return aLayout;
+}
 }
 
 void ScUnoAddInCollection::ReadFromAddIn( const uno::Reference<cpo::uno::XInterface>& xInterface )
@@ -880,30 +938,12 @@ void ScUnoAddInCollection::ReadFromAddIn( const uno::Reference<cpo::uno::XInterf
                 // stored function name: (service name).(function)
                 OUString aFuncName = aServiceName + "." + aFuncU;
 
-                bool bValid = true;
-                sal_Int32 nVisibleCount = 0;
-                sal_Int32 nCallerPos = SC_CALLERPOS_NONE;
-
-                cpo::uno::Sequence<reflection::ParamInfo> aParams =
+                const cpo::uno::Sequence<reflection::ParamInfo> aParams =
                         xFunc->getParameterInfos();
-                sal_Int32 nParamCount = aParams.getLength();
+                const AddInParamLayout aLayout = classifyAddInParams(aParams);
+                const sal_Int32 nParamCount = aParams.getLength();
                 const reflection::ParamInfo* pParArr = aParams.getConstArray();
-                sal_Int32 nParamPos;
-                for (nParamPos=0; nParamPos<nParamCount; nParamPos++)
-                {
-                    if ( pParArr[nParamPos].aMode != reflection::ParamMode_IN )
-                        bValid = false;
-                    uno::Reference<reflection::XIdlClass> xParClass =
-                                pParArr[nParamPos].aType;
-                    ScAddInArgumentType eArgType = lcl_GetArgType( xParClass );
-                    if ( eArgType == SC_ADDINARG_NONE )
-                        bValid = false;
-                    else if ( eArgType == SC_ADDINARG_CALLER )
-                        nCallerPos = nParamPos;
-                    else
-                        ++nVisibleCount;
-                }
-                if (bValid)
+                if (aLayout.bValid)
                 {
                     sal_uInt16 nCategory = lcl_GetCategory(
                             xAddIn->getProgrammaticCategoryName( aFuncU ) );
@@ -933,17 +973,17 @@ void ScUnoAddInCollection::ReadFromAddIn( const uno::Reference<cpo::uno::XInterf
                     }
 
                     std::unique_ptr<ScAddInArgDesc[]> pVisibleArgs;
-                    if ( nVisibleCount > 0 )
+                    if ( aLayout.nVisibleCount > 0 )
                     {
                         ScAddInArgDesc aDesc;
-                        pVisibleArgs.reset(new ScAddInArgDesc[nVisibleCount]);
+                        pVisibleArgs.reset(new ScAddInArgDesc[aLayout.nVisibleCount]);
                         sal_Int32 nDestPos = 0;
-                        for (nParamPos=0; nParamPos<nParamCount; nParamPos++)
+                        for (sal_Int32 nParamPos = 0; nParamPos < nParamCount; ++nParamPos)
                         {
                             uno::Reference<reflection::XIdlClass> xParClass =
                                 pParArr[nParamPos].aType;
                             ScAddInArgumentType eArgType = lcl_GetArgType( xParClass );
-                            if ( eArgType != SC_ADDINARG_CALLER )
+                            if ( !isHiddenArgType(eArgType) )
                             {
                                 OUString aArgName;
                                 try
@@ -980,14 +1020,15 @@ void ScUnoAddInCollection::ReadFromAddIn( const uno::Reference<cpo::uno::XInterf
                                 pVisibleArgs[nDestPos++] = aDesc;
                             }
                         }
-                        OSL_ENSURE( nDestPos==nVisibleCount, "wrong count" );
+                        OSL_ENSURE( nDestPos==aLayout.nVisibleCount, "wrong count" );
                     }
 
                     ppFuncData[nFuncPos+nOld].reset( new ScUnoAddInFuncData(
                         aFuncName, aLocalName, aDescription,
                         nCategory, sHelpId,
                         xFunc, aObject,
-                        nVisibleCount, pVisibleArgs.get(), nCallerPos ) );
+                        aLayout.nVisibleCount, pVisibleArgs.get(),
+                        aLayout.nCallerPos, aLayout.nCallerCellPos ) );
 
                     ScUnoAddInFuncData* pData = ppFuncData[nFuncPos+nOld].get();
                     pExactHashMap->emplace(
@@ -1114,42 +1155,23 @@ void ScUnoAddInCollection::UpdateFromAddIn( const uno::Reference<cpo::uno::XInte
                 // Local names and descriptions from pOldData are looked up using the
                 // internal argument name.
 
-                bool bValid = true;
-                sal_Int32 nVisibleCount = 0;
-                sal_Int32 nCallerPos = SC_CALLERPOS_NONE;
-
                 const cpo::uno::Sequence<reflection::ParamInfo> aParams =
                         xFunc->getParameterInfos();
-                sal_Int32 nParamCount = aParams.getLength();
-                const reflection::ParamInfo* pParArr = aParams.getConstArray();
-                for (sal_Int32 nParamPos=0; nParamPos<nParamCount; nParamPos++)
-                {
-                    if ( pParArr[nParamPos].aMode != reflection::ParamMode_IN )
-                        bValid = false;
-                    uno::Reference<reflection::XIdlClass> xParClass =
-                                pParArr[nParamPos].aType;
-                    ScAddInArgumentType eArgType = lcl_GetArgType( xParClass );
-                    if ( eArgType == SC_ADDINARG_NONE )
-                        bValid = false;
-                    else if ( eArgType == SC_ADDINARG_CALLER )
-                        nCallerPos = nParamPos;
-                    else
-                        ++nVisibleCount;
-                }
-                if (bValid)
+                const AddInParamLayout aLayout = classifyAddInParams(aParams);
+                if (aLayout.bValid)
                 {
                     std::unique_ptr<ScAddInArgDesc[]> pVisibleArgs;
-                    if ( nVisibleCount > 0 )
+                    if ( aLayout.nVisibleCount > 0 )
                     {
                         ScAddInArgDesc aDesc;
-                        pVisibleArgs.reset(new ScAddInArgDesc[nVisibleCount]);
+                        pVisibleArgs.reset(new ScAddInArgDesc[aLayout.nVisibleCount]);
                         sal_Int32 nDestPos = 0;
                         for (const auto& rParam : aParams)
                         {
                             uno::Reference<reflection::XIdlClass> xParClass =
                                 rParam.aType;
                             ScAddInArgumentType eArgType = lcl_GetArgType( xParClass );
-                            if ( eArgType != SC_ADDINARG_CALLER )
+                            if ( !isHiddenArgType(eArgType) )
                             {
                                 const ScAddInArgDesc* pOldArgDesc =
                                     lcl_FindArgDesc( *pOldData, rParam.aName );
@@ -1173,12 +1195,13 @@ void ScUnoAddInCollection::UpdateFromAddIn( const uno::Reference<cpo::uno::XInte
                                 pVisibleArgs[nDestPos++] = aDesc;
                             }
                         }
-                        OSL_ENSURE( nDestPos==nVisibleCount, "wrong count" );
+                        OSL_ENSURE( nDestPos==aLayout.nVisibleCount, "wrong count" );
                     }
 
                     pOldData->SetFunction( xFunc, aObject );
-                    pOldData->SetArguments( nVisibleCount, pVisibleArgs.get() );
-                    pOldData->SetCallerPos( nCallerPos );
+                    pOldData->SetArguments( aLayout.nVisibleCount, pVisibleArgs.get() );
+                    pOldData->SetCallerPos( aLayout.nCallerPos );
+                    pOldData->SetCallerCellPos( aLayout.nCallerCellPos );
 
                     if ( pFunctionList )
                         lcl_UpdateFunctionList( *pFunctionList, *pOldData, bEnglishFunctionNames );
@@ -1320,7 +1343,7 @@ bool ScUnoAddInCollection::FillFunctionDescFromData( const ScUnoAddInFuncData& r
         aDesc = rFuncData.GetLocalName();      // use name if no description is available
     rDesc.mxFuncDesc = aDesc ;
 
-    // AddInArgumentType_CALLER is already left out in FuncData
+    // Hidden caller arguments (CALLER and CALLER_CELL) are already left out in FuncData
 
     rDesc.nArgCount = static_cast<sal_uInt16>(nArgCount);
     if ( nArgCount )
@@ -1359,6 +1382,7 @@ bool ScUnoAddInCollection::FillFunctionDescFromData( const ScUnoAddInFuncData& r
 
 ScUnoAddInCall::ScUnoAddInCall( ScDocument& rDoc, ScUnoAddInCollection& rColl, const OUString& rName,
                                 sal_Int32 nParamCount ) :
+    maCallerCell( -1, -1, -1 ),
     mrDoc( rDoc ),
     bValidCount( false ),
     nErrCode( FormulaError::NoCode ),      // before function was called
@@ -1416,6 +1440,16 @@ ScAddInArgumentType ScUnoAddInCall::GetArgType( sal_Int32 nPos )
             return pArgs[nPos].eType;
     }
     return SC_ADDINARG_VALUE_OR_ARRAY;      //TODO: error code !!!!
+}
+
+bool ScUnoAddInCall::NeedsCallerCell() const
+{
+    return pFuncData && pFuncData->GetCallerCellPos() != SC_CALLERPOS_NONE;
+}
+
+void ScUnoAddInCall::SetCallerCell( const table::CellAddress& rCell )
+{
+    maCallerCell = rCell;
 }
 
 void ScUnoAddInCall::SetParam( sal_Int32 nPos, const cpo::uno::Any& rValue )
@@ -1527,32 +1561,45 @@ void ScUnoAddInCall::ExecuteCall()
         aArgs.getArray()[nCount-1] <<= aVarArg;
     }
 
-    if ( pFuncData->GetCallerPos() != SC_CALLERPOS_NONE )
+    const sal_Int32 nCallerPos = pFuncData->GetCallerPos();
+    const sal_Int32 nCallerCellPos = pFuncData->GetCallerCellPos();
+    const bool bHasCaller = nCallerPos != SC_CALLERPOS_NONE;
+    const bool bHasCallerCell = nCallerCellPos != SC_CALLERPOS_NONE;
+
+    if (bHasCaller || bHasCallerCell)
     {
-        rtl::Reference<AddInCaller> xCaller = new AddInCaller(mrDoc);
-        cpo::uno::Any aCallerAny;
-        aCallerAny <<= uno::Reference<beans::XPropertySet>(xCaller);
+        rtl::Reference<AddInCaller> xCaller;
+        if (bHasCaller)
+            xCaller = new AddInCaller(mrDoc);
 
-        sal_Int32 nUserLen = aArgs.getLength();
-        sal_Int32 nCallPos = pFuncData->GetCallerPos();
-        if (nCallPos>nUserLen)                          // should not happen
-        {
-            OSL_FAIL("wrong CallPos");
-            nCallPos = nUserLen;
-        }
+        const sal_Int32 nUserLen = aArgs.getLength();
+        const sal_Int32 nHiddenCount = (bHasCaller ? 1 : 0) + (bHasCallerCell ? 1 : 0);
+        const sal_Int32 nDestLen = nUserLen + nHiddenCount;
 
-        sal_Int32 nDestLen = nUserLen + 1;
-        cpo::uno::Sequence<cpo::uno::Any> aRealArgs( nDestLen );
+        OSL_ENSURE((!bHasCaller || (nCallerPos >= 0 && nCallerPos < nDestLen))
+                       && (!bHasCallerCell || (nCallerCellPos >= 0 && nCallerCellPos < nDestLen))
+                       && (!bHasCaller || !bHasCallerCell || nCallerPos != nCallerCellPos),
+                   "invalid hidden argument position");
+
+        cpo::uno::Sequence<cpo::uno::Any> aRealArgs(nDestLen);
         cpo::uno::Any* pDest = aRealArgs.getArray();
+        sal_Int32 nUserIdx = 0;
+        for (sal_Int32 nDestIdx = 0; nDestIdx < nDestLen; ++nDestIdx)
+        {
+            if (bHasCaller && nDestIdx == nCallerPos)
+                pDest[nDestIdx] <<= uno::Reference<beans::XPropertySet>(xCaller);
+            else if (bHasCallerCell && nDestIdx == nCallerCellPos)
+                pDest[nDestIdx] <<= maCallerCell;
+            else
+                pDest[nDestIdx] = aArgs[nUserIdx++];
+        }
+        OSL_ENSURE(nUserIdx == nUserLen, "wrong user argument count");
 
-        pDest = std::copy_n(std::cbegin(aArgs), nCallPos, pDest);
-        *pDest = std::move(aCallerAny);
-        std::copy(std::next(std::cbegin(aArgs), nCallPos), std::cend(aArgs), std::next(pDest));
-
-        ExecuteCallWithArgs( aRealArgs );
+        ExecuteCallWithArgs(aRealArgs);
 
         // Detach the formatter of the document, as the add-in may keep the caller.
-        xCaller->SetNumberFormatter(nullptr);
+        if (xCaller.is())
+            xCaller->SetNumberFormatter(nullptr);
     }
     else
         ExecuteCallWithArgs( aArgs );

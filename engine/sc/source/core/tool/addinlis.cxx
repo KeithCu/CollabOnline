@@ -17,6 +17,7 @@
  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
  */
 
+#include <comphelper/diagnose_ex.hxx>
 #include <sfx2/objsh.hxx>
 #include <utility>
 #include <vcl/svapp.hxx>
@@ -28,6 +29,7 @@
 #include <brdcst.hxx>
 
 #include <com/sun/star/sheet/XVolatileResult.hpp>
+#include <org/collaboraoffice/sheet/XVolatileResultHardRecalc.hpp>
 
 using namespace com::sun::star;
 using namespace ::cpo;
@@ -97,6 +99,34 @@ void ScAddInListener::RemoveDocument( ScDocument* pDocumentP )
             }
         }
         ++iter;
+    }
+}
+
+void ScAddInListener::NotifyHardRecalc( ScDocument* pDoc, SCTAB nTab )
+{
+    if (aAllListeners.empty())
+        return;
+
+    // Take a snapshot because invalidateForHardRecalc() may add or remove listeners.
+    const std::vector<rtl::Reference<ScAddInListener>> aSnapshot = aAllListeners;
+    for (const rtl::Reference<ScAddInListener>& rListener : aSnapshot)
+    {
+        if (!rListener->HasDocument(pDoc))
+            continue;
+
+        const uno::Reference<org::collaboraoffice::sheet::XVolatileResultHardRecalc> xHardRecalc(
+            rListener->xVolRes, uno::UNO_QUERY);
+        if (!xHardRecalc.is())
+            continue;
+
+        try
+        {
+            xHardRecalc->invalidateForHardRecalc(nTab);
+        }
+        catch (const uno::Exception&)
+        {
+            TOOLS_WARN_EXCEPTION("sc", "invalidateForHardRecalc failed");
+        }
     }
 }
 

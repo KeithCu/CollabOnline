@@ -4015,6 +4015,10 @@ $(eval $(call gb_UnoApi_add_idlfiles,offapi,com/sun/star/xsd,\
 	XDataType \
 ))
 
+$(eval $(call gb_UnoApi_add_idlfiles,offapi,org/collaboraoffice/sheet,\
+	XVolatileResultHardRecalc \
+))
+
 $(eval $(call gb_UnoApi_add_idlfiles,offapi,org/freedesktop/PackageKit,\
     XSyncDbusSessionHelper \
     XModify \

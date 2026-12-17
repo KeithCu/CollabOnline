@@ -21,6 +21,7 @@
 
 #include <memory>
 #include "adiasync.hxx"
+#include <types.hxx>
 #include <com/sun/star/sheet/XResultListener.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
 #include <cppuhelper/implbase.hxx>
@@ -57,6 +58,8 @@ public:
     static ScAddInListener* Get( const cpo::uno::Reference<css::sheet::XVolatileResult>& xVR );
 
     static void RemoveDocument( ScDocument* pDocument );
+
+    static void NotifyHardRecalc( ScDocument* pDoc, SCTAB nTab = -1 );
 
     bool HasDocument( ScDocument* pDoc ) const
          { return pDocs->find( pDoc ) != pDocs->end(); }

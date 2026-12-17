@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <com/sun/star/table/CellAddress.hpp>
 #include <com/sun/star/table/XCellRange.hpp>
 #include <com/sun/star/script/XInvocation.hpp>
 #include <com/sun/star/sheet/XSheetCellRange.hpp>
@@ -3150,6 +3151,19 @@ void ScInterpreter::ScExternal()
 
         if ( !aCall.ValidParamCount() )
             SetError( FormulaError::IllegalParameter );
+
+        if (aCall.NeedsCallerCell() && GetError() == FormulaError::NONE)
+        {
+            // Check pArr against standalone formulas and GetFormulaCell against detached cells.
+            if (pMyFormulaCell && !mrDoc.IsFunctionAccess()
+                && pArr == pMyFormulaCell->GetCode()
+                && mrDoc.GetFormulaCell(pMyFormulaCell->aPos) == pMyFormulaCell)
+            {
+                const ScAddress& rCellPos = pMyFormulaCell->aPos;
+                aCall.SetCallerCell(
+                    table::CellAddress(rCellPos.Tab(), rCellPos.Col(), rCellPos.Row()));
+            }
+        }
 
         short nPar = nParamCount;
         while ( nPar > 0 && GetError() == FormulaError::NONE )

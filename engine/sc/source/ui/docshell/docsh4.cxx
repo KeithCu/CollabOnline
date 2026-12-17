@@ -71,6 +71,7 @@
 #include <docuno.hxx>
 
 #include <docsh.hxx>
+#include <addinlis.hxx>
 #include "docshimp.hxx"
 #include <docfunc.hxx>
 #include <scres.hrc>
@@ -1920,6 +1921,7 @@ std::optional<std::chrono::nanoseconds> ScDocShell::DoHardRecalc()
         ScTabView::UpdateInputLine();     // InputEnterHandler
         pSh->UpdateInputHandler();
     }
+    ScAddInListener::NotifyHardRecalc( m_pDocument.get(), -1 );
     auto aStart = std::chrono::steady_clock::now();
     m_pDocument->CalcAll();
     const std::chrono::nanoseconds aCalcDuration = std::chrono::steady_clock::now() - aStart;
@@ -1965,6 +1967,8 @@ std::optional<std::chrono::nanoseconds> ScDocShell::DoHardRecalcSheet(SCTAB nTab
     // Only under this guard is a formula group with an IF, IFS or SWITCH
     // parallelised, so the sheet calculates as it would in a full recalculation.
     ScDocShellRecalcGuard aRecalcGuard(rDocument);
+    ScAddInListener::NotifyHardRecalc( &rDocument, nTab );
+
     rDocument.SetDirty(ScRange(0, 0, nTab, rDocument.MaxCol(), rDocument.MaxRow(), nTab),
                        /*bIncludeEmptyCells*/ false);
 

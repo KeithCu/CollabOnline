@@ -20,6 +20,7 @@
 #pragma once
 
 #include <memory>
+#include <com/sun/star/table/CellAddress.hpp>
 #include <cpo/uno/Any.h>
 #include <cpo/uno/Reference.h>
 #include <cpo/uno/Sequence.h>
@@ -60,6 +61,7 @@ enum ScAddInArgumentType
     SC_ADDINARG_VALUE_OR_ARRAY,         ///< any
     SC_ADDINARG_CELLRANGE,              ///< XCellRange
     SC_ADDINARG_CALLER,                 ///< XPropertySet
+    SC_ADDINARG_CALLER_CELL,            ///< table::CellAddress
     SC_ADDINARG_VARARGS                 ///< sequence<any>
 };
 
@@ -96,6 +98,7 @@ private:
     std::unique_ptr<ScAddInArgDesc[]>
                         pArgDescs;
     sal_Int32           nCallerPos;
+    sal_Int32           nCallerCellPos;
     sal_uInt16          nCategory;
     OUString            sHelpId;
     mutable ::std::vector< LocalizedName > maCompNames;
@@ -108,7 +111,7 @@ public:
                                     cpo::uno::Reference< cpo::reflection::XIdlMethod> aFunc,
                                     cpo::uno::Any aO,
                                     sal_Int32 nAC, const ScAddInArgDesc* pAD,
-                                    sal_Int32 nCP );
+                                    sal_Int32 nCP, sal_Int32 nCCP );
                 ~ScUnoAddInFuncData();
 
     const OUString&  GetOriginalName() const     { return aOriginalName; }
@@ -122,6 +125,7 @@ public:
     sal_Int32               GetArgumentCount() const    { return nArgCount; }
     const ScAddInArgDesc*   GetArguments() const        { return pArgDescs.get(); }
     sal_Int32               GetCallerPos() const        { return nCallerPos; }
+    sal_Int32               GetCallerCellPos() const    { return nCallerCellPos; }
     const OUString&         GetDescription() const      { return aDescription; }
     sal_uInt16              GetCategory() const         { return nCategory; }
     const OUString&         GetHelpId() const           { return sHelpId; }
@@ -134,6 +138,7 @@ public:
                          const cpo::uno::Any& rNewObj );
     void    SetArguments( sal_Int32 nNewCount, const ScAddInArgDesc* pNewDescs );
     void    SetCallerPos( sal_Int32 nNewPos );
+    void    SetCallerCellPos( sal_Int32 nNewPos );
     void    SetCompNames( ::std::vector< LocalizedName >&& rNew );
 
     /// Takes care of handling an empty name *after* upper local name was set.
@@ -197,6 +202,7 @@ private:
     const ScUnoAddInFuncData*   pFuncData;
     cpo::uno::Sequence<cpo::uno::Any>         aArgs;
     cpo::uno::Sequence<cpo::uno::Any>         aVarArg;
+    css::table::CellAddress     maCallerCell;
     ScDocument&                 mrDoc;
     bool                        bValidCount;
     // result:
@@ -214,6 +220,9 @@ public:
                     ScUnoAddInCall( ScDocument& rDoc, ScUnoAddInCollection& rColl, const OUString& rName,
                                     sal_Int32 nParamCount );
                     ~ScUnoAddInCall();
+
+    bool                NeedsCallerCell() const;
+    void                SetCallerCell( const css::table::CellAddress& rCell );
 
     bool                ValidParamCount() { return bValidCount;}
     ScAddInArgumentType GetArgType( sal_Int32 nPos );
