@@ -3183,6 +3183,11 @@ void ScInterpreter::ScExternal()
 
         ScUnoAddInCall aCall( mrDoc, *ScGlobal::GetAddInCollection(), aUnoName, nParamCount );
 
+        // A function with ERRORS_AS_TEXT receives error cells of a range or matrix argument at an
+        // any or sequence<sequence<any>> position as their fixed English error text, except a
+        // circular reference or Busy.
+        const bool bErrorsAsText = aCall.TakesErrorsAsText();
+
         if ( !aCall.ValidParamCount() )
             SetError( FormulaError::IllegalParameter );
 
@@ -3368,12 +3373,16 @@ void ScInterpreter::ScExternal()
                             {
                                 ScRange aRange;
                                 PopDoubleRef( aRange );
-                                if (!ScRangeToSequence::FillMixedArray( aParam, mrDoc, aRange ))
+                                if (!ScRangeToSequence::FillMixedArray( aParam, mrDoc, aRange,
+                                                                       /*bAllowNV=*/false,
+                                                                       bErrorsAsText ))
                                     SetError(getAddInRangeError(mrDoc, aRange));
                             }
                             break;
                         case svMatrix:
-                            if (!ScRangeToSequence::FillMixedArray( aParam, PopMatrix().get() ))
+                            if (!ScRangeToSequence::FillMixedArray( aParam, PopMatrix().get(),
+                                                                   /*bDataTypes=*/false,
+                                                                   bErrorsAsText ))
                                 SetError(FormulaError::IllegalParameter);
                             break;
                         default:
@@ -3412,12 +3421,16 @@ void ScInterpreter::ScExternal()
                             {
                                 ScRange aRange;
                                 PopDoubleRef( aRange );
-                                if (!ScRangeToSequence::FillMixedArray( aParam, mrDoc, aRange ))
+                                if (!ScRangeToSequence::FillMixedArray( aParam, mrDoc, aRange,
+                                                                       /*bAllowNV=*/false,
+                                                                       bErrorsAsText ))
                                     SetError(getAddInRangeError(mrDoc, aRange));
                             }
                             break;
                         case svMatrix:
-                            if (!ScRangeToSequence::FillMixedArray( aParam, PopMatrix().get() ))
+                            if (!ScRangeToSequence::FillMixedArray( aParam, PopMatrix().get(),
+                                                                   /*bDataTypes=*/false,
+                                                                   bErrorsAsText ))
                                 SetError(FormulaError::IllegalParameter);
                             break;
                         default:

@@ -1,0 +1,33 @@
+/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4; fill-column: 100 -*- */
+/*
+ * Copyright the Collabora Office contributors.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
+module org { module collaboraoffice { module sheet {
+
+/** Properties of one add-in function that Calc reads once, when it reads the add-in. */
+constants AddInFunctionCapability
+{
+    /** An error cell of a range argument, or an error element of a matrix argument, at an any or
+        sequence<sequence<any>> position reaches the function as the error's fixed English name
+        ("#DIV/0!", "Err:504") instead of failing the call. A single reference to an error cell
+        still fails. A circular reference or a result that is not available yet still fails or
+        waits. */
+    const long ERRORS_AS_TEXT = 1;
+
+    /** The function's result is an array: a formula typed over it is a dynamic array. */
+    const long ARRAY_RESULT = 2;
+
+    /** Its sequence<any> parameters take references, not values. */
+    const long REFERENCE_VARARGS = 4;
+};
+
+}; }; };
+
+/* vim:set shiftwidth=4 softtabstop=4 expandtab cinoptions=b1,g0,N-s cinkeys+=0=break: */

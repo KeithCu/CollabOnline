@@ -104,6 +104,7 @@ private:
     OUString            sHelpId;
     mutable ::std::vector< LocalizedName > maCompNames;
     mutable bool        bCompInitialized;
+    sal_Int32           mnCapabilities;
 
 public:
                 ScUnoAddInFuncData( const OUString& rNam, const OUString& rLoc,
@@ -130,6 +131,8 @@ public:
     const OUString&         GetDescription() const      { return aDescription; }
     sal_uInt16              GetCategory() const         { return nCategory; }
     const OUString&         GetHelpId() const           { return sHelpId; }
+    bool                    HasCapability( sal_Int32 nFlag ) const
+                                { return (mnCapabilities & nFlag) != 0; }
 
     const ::std::vector< LocalizedName >&  GetCompNames() const;
     bool                    GetExcelName( const LanguageTag& rDestLang, OUString& rRetExcelName,
@@ -140,6 +143,7 @@ public:
     void    SetArguments( sal_Int32 nNewCount, const ScAddInArgDesc* pNewDescs );
     void    SetCallerPos( sal_Int32 nNewPos );
     void    SetCallerCellPos( sal_Int32 nNewPos );
+    void    SetCapabilities( sal_Int32 nCapabilities );
     void    SetCompNames( ::std::vector< LocalizedName >&& rNew );
 
     /// Takes care of handling an empty name *after* upper local name was set.
@@ -182,7 +186,7 @@ public:
                          */
     const ScUnoAddInFuncData*   GetFuncData( sal_Int32 nIndex );
 
-    void                Clear();
+    SC_DLLPUBLIC void   Clear();
 
     void                LocalizeString( OUString& rName );    ///< modify rName - input: exact name
 
@@ -223,6 +227,7 @@ public:
                                     sal_Int32 nParamCount );
                     ~ScUnoAddInCall();
 
+    bool                TakesErrorsAsText() const;
     bool                NeedsCallerCell() const;
     void                SetCallerCell( const css::table::CellAddress& rCell );
 

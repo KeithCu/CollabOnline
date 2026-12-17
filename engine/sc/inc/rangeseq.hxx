@@ -28,6 +28,7 @@ struct ScInterpreterContext;
 class ScDocument;
 class ScMatrix;
 class ScRange;
+enum class FormulaError : sal_uInt16;
 
 class ScRangeToSequence
 {
@@ -44,18 +45,30 @@ public:
                                 ScDocument& rDoc, const ScRange& rRange );
     static bool FillStringArray( cpo::uno::Any& rAny,
                                 const ScMatrix* pMatrix, const ScInterpreterContext& rContext );
+    /** @param bErrorsAsText
+            An error cell becomes its fixed English error name ("#DIV/0!", "Err:504") and does
+            not fail the fill; a circular reference or Busy still fails it.
+     */
     static bool FillMixedArray( cpo::uno::Any& rAny,
                                 ScDocument& rDoc, const ScRange& rRange,
-                                bool bAllowNV = false );
+                                bool bAllowNV = false, bool bErrorsAsText = false );
 
     /** @param bDataTypes
             Additionally to the differentiation between string and double allow
             differentiation between other types such as boolean. Needed for
             implementation of XFormulaParser. If <FALSE/>, boolean values are
             treated as ordinary double values 1 (true) and 0 (false).
+        @param bErrorsAsText
+            An error element becomes its fixed English error name ("#DIV/0!", "Err:504")
+            instead of an error-coded double; a circular reference or Busy stays error-coded
+            and is set at the interpreter.
      */
     static bool FillMixedArray( cpo::uno::Any& rAny,
-                                const ScMatrix* pMatrix, bool bDataTypes = false );
+                                const ScMatrix* pMatrix, bool bDataTypes = false,
+                                bool bErrorsAsText = false );
+
+    /** An error that is interpreter control (circular reference or Busy), not cell data. */
+    static bool IsControlError( FormulaError nErr );
 };
 
 class ScApiTypeConversion

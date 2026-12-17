@@ -273,6 +273,7 @@ public:
     OpCode GetEnglishOpCode( const OUString& rName ) const;
 
     FormulaError GetErrorConstant( const OUString& rName ) const;
+    static OpCode GetErrorConstantOpCode( FormulaError nError );
     void AppendErrorConstant( OUStringBuffer& rBuffer, FormulaError nError ) const;
 
     void EnableJumpCommandReorder( bool bEnable );

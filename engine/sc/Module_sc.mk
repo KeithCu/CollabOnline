@@ -56,6 +56,7 @@ $(eval $(call gb_Module_add_check_targets,sc,\
 	CppunitTest_sc_ucalc_tablestyles \
 	CppunitTest_sc_ucalc_formula \
 	CppunitTest_sc_ucalc_formula2 \
+	CppunitTest_sc_ucalc_addin \
 	CppunitTest_sc_ucalc_addin_caller_cell \
 	CppunitTest_sc_ucalc_imageresult \
 	CppunitTest_sc_ucalc_spilled_range \

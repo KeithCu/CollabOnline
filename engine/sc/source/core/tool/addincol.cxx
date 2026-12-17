@@ -52,6 +52,8 @@
 #include <com/sun/star/sheet/NoConvergenceException.hpp>
 #include <com/sun/star/sheet/XAddIn.hpp>
 #include <com/sun/star/sheet/XVolatileResult.hpp>
+#include <org/collaboraoffice/sheet/AddInFunctionCapability.hpp>
+#include <org/collaboraoffice/sheet/XAddInFunctionCapabilities.hpp>
 
 #include <addincol.hxx>
 #include <addinhelpid.hxx>
@@ -96,7 +98,8 @@ ScUnoAddInFuncData::ScUnoAddInFuncData( const OUString& rNam, const OUString& rL
     nCallerCellPos( nCCP ),
     nCategory( nCat ),
     sHelpId(std::move( sHelp )),
-    bCompInitialized( false )
+    bCompInitialized( false ),
+    mnCapabilities( 0 )
 {
     if ( nArgCount )
     {
@@ -253,6 +256,11 @@ void ScUnoAddInFuncData::SetCallerPos( sal_Int32 nNewPos )
 void ScUnoAddInFuncData::SetCallerCellPos( sal_Int32 nNewPos )
 {
     nCallerCellPos = nNewPos;
+}
+
+void ScUnoAddInFuncData::SetCapabilities( sal_Int32 nCapabilities )
+{
+    mnCapabilities = nCapabilities;
 }
 
 ScUnoAddInCollection::ScUnoAddInCollection() :
@@ -845,6 +853,9 @@ void ScUnoAddInCollection::ReadFromAddIn( const uno::Reference<cpo::uno::XInterf
     if ( !(xAddIn.is() && xName.is()) )
         return;
 
+    uno::Reference<org::collaboraoffice::sheet::XAddInFunctionCapabilities> xCapabilities(
+        xInterface, uno::UNO_QUERY );
+
     // Even if GetUseEnglishFunctionName() would return true, do not set the
     // locale to en-US to get English function names as that also would mix in
     // English descriptions and parameter names. Also, setting a locale will
@@ -926,7 +937,9 @@ void ScUnoAddInCollection::ReadFromAddIn( const uno::Reference<cpo::uno::XInterf
                     IsTypeName( sName,
                         cppu::UnoType<lang::XServiceInfo>::get()) ||
                     IsTypeName( sName,
-                        cppu::UnoType<sheet::XAddIn>::get()) );
+                        cppu::UnoType<sheet::XAddIn>::get()) ||
+                    IsTypeName( sName,
+                        cppu::UnoType<org::collaboraoffice::sheet::XAddInFunctionCapabilities>::get()) );
             }
             if (!bSkip)
             {
@@ -1035,6 +1048,20 @@ void ScUnoAddInCollection::ReadFromAddIn( const uno::Reference<cpo::uno::XInterf
                         aLayout.nCallerPos, aLayout.nCallerCellPos ) );
 
                     ScUnoAddInFuncData* pData = ppFuncData[nFuncPos+nOld].get();
+                    if (xCapabilities.is())
+                    {
+                        try
+                        {
+                            pData->SetCapabilities(
+                                xCapabilities->getFunctionCapabilities( aFuncU ) );
+                        }
+                        catch (const cpo::uno::Exception&)
+                        {
+                            SAL_WARN("sc.core",
+                                     "Failed to read capabilities for add-in function "
+                                         << aFuncName);
+                        }
+                    }
                     pExactHashMap->emplace(
                                 pData->GetOriginalName(),
                                 pData );
@@ -1122,6 +1149,9 @@ void ScUnoAddInCollection::UpdateFromAddIn( const uno::Reference<cpo::uno::XInte
     if ( xLoc.is() )        // optional in new add-ins
         xLoc->setLocale( Application::GetSettings().GetUILanguageTag().getLocale());
 
+    uno::Reference<org::collaboraoffice::sheet::XAddInFunctionCapabilities> xCapabilities(
+        xInterface, uno::UNO_QUERY );
+
     // if function list was already initialized, it must be updated
 
     ScFunctionList* pFunctionList = nullptr;
@@ -1206,6 +1236,20 @@ void ScUnoAddInCollection::UpdateFromAddIn( const uno::Reference<cpo::uno::XInte
                     pOldData->SetArguments( aLayout.nVisibleCount, pVisibleArgs.get() );
                     pOldData->SetCallerPos( aLayout.nCallerPos );
                     pOldData->SetCallerCellPos( aLayout.nCallerCellPos );
+                    if (xCapabilities.is())
+                    {
+                        try
+                        {
+                            pOldData->SetCapabilities(
+                                xCapabilities->getFunctionCapabilities( aFuncU ) );
+                        }
+                        catch (const cpo::uno::Exception&)
+                        {
+                            SAL_WARN("sc.core",
+                                     "Failed to read capabilities for add-in function "
+                                         << aFuncName);
+                        }
+                    }
 
                     if ( pFunctionList )
                         lcl_UpdateFunctionList( *pFunctionList, *pOldData, bEnglishFunctionNames );
@@ -1444,6 +1488,13 @@ ScAddInArgumentType ScUnoAddInCall::GetArgType( sal_Int32 nPos )
             return pArgs[nPos].eType;
     }
     return SC_ADDINARG_VALUE_OR_ARRAY;      //TODO: error code !!!!
+}
+
+bool ScUnoAddInCall::TakesErrorsAsText() const
+{
+    return pFuncData
+           && pFuncData->HasCapability(
+               org::collaboraoffice::sheet::AddInFunctionCapability::ERRORS_AS_TEXT );
 }
 
 bool ScUnoAddInCall::NeedsCallerCell() const

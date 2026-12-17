@@ -70,7 +70,9 @@
 #include <listenerqueryids.hxx>
 #include <grouparealistener.hxx>
 #include <formulalogger.hxx>
+#include <addincol.hxx>
 #include <com/sun/star/sheet/FormulaLanguage.hpp>
+#include <org/collaboraoffice/sheet/AddInFunctionCapability.hpp>
 
 #if HAVE_FEATURE_OPENCL
 #include <opencl/openclwrapper.hxx>
@@ -1668,9 +1670,10 @@ bool rpnTopIsImplicitIntersection(const ScTokenArray& rCode)
 // Bottom-up RPN walk that decides whether the formula intends to produce
 // an array. A push of a range or inline matrix is an array on the stack.
 // Binary and unary operators preserve array-ness through any operand. A
-// function known to return a matrix (UNIQUE, TRANSPOSE, MMULT ...) pushes
-// an array, every other function reduces to a scalar. Returns false if
-// the walk cannot decide: jump commands, arity mismatch, null tokens.
+// function known to return a matrix (UNIQUE, TRANSPOSE, MMULT ...) or an
+// add-in function that declares an array result pushes an array; every
+// other function reduces to a scalar. Returns false if the walk cannot
+// decide: jump commands, arity mismatch, null tokens.
 bool intendsArrayResultInRange(formula::FormulaToken* const* pRpn,
                                sal_uInt16 nStart, sal_uInt16 nEnd)
 {
@@ -1742,6 +1745,19 @@ bool intendsArrayResultInRange(formula::FormulaToken* const* pRpn,
             bResultArray = true;
         else if (formula::FormulaCompiler::IsMatrixFunction(eOp) || p->IsInForceArray())
             bResultArray = true;
+        else if (eOp == ocExternal && p->GetType() == formula::svExternal)
+        {
+            ScUnoAddInCollection* pAddIns = ScGlobal::GetAddInCollection();
+            const OUString aUnoName = pAddIns->FindFunction(
+                static_cast<const FormulaExternalToken*>(p)->GetExternal().toAsciiUpperCase(),
+                false);
+            const ScUnoAddInFuncData* pFuncData
+                = aUnoName.isEmpty() ? nullptr : pAddIns->GetFuncData(aUnoName, true);
+            bResultArray
+                = pFuncData
+                  && pFuncData->HasCapability(
+                      org::collaboraoffice::sheet::AddInFunctionCapability::ARRAY_RESULT);
+        }
         else if (eOp == ocRange || eOp == ocUnion || eOp == ocIntersect)
             // The ODFF parser keeps A:B style range constructors as
             // their own opcodes instead of folding them into a single

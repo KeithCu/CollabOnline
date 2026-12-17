@@ -1577,50 +1577,46 @@ void FormulaCompiler::EnableStopOnError( bool bEnable )
     mbStopOnError = bEnable;
 }
 
-void FormulaCompiler::AppendErrorConstant( OUStringBuffer& rBuffer, FormulaError nError ) const
+OpCode FormulaCompiler::GetErrorConstantOpCode( FormulaError nError )
 {
-    OpCode eOp;
     switch (nError)
     {
         case FormulaError::NoCode:
-            eOp = ocErrNull;
-            break;
+            return ocErrNull;
         case FormulaError::DivisionByZero:
-            eOp = ocErrDivZero;
-            break;
+            return ocErrDivZero;
         case FormulaError::NoValue:
-            eOp = ocErrValue;
-            break;
+            return ocErrValue;
         case FormulaError::NoRef:
-            eOp = ocErrRef;
-            break;
+            return ocErrRef;
         case FormulaError::NoName:
-            eOp = ocErrName;
-            break;
+            return ocErrName;
         case FormulaError::IllegalFPOperation:
-            eOp = ocErrNum;
-            break;
+            return ocErrNum;
         case FormulaError::NotAvailable:
-            eOp = ocErrNA;
-            break;
+            return ocErrNA;
         case FormulaError::Spill:
-            eOp = ocErrSpill;
-            break;
+            return ocErrSpill;
         case FormulaError::Calculation:
-            eOp = ocErrCalculation;
-            break;
+            return ocErrCalculation;
         case FormulaError::Blocked:
-            eOp = ocErrBlocked;
-            break;
+            return ocErrBlocked;
         default:
-            {
-                // Per convention create detailed "#ERRxxx!" constants, always
-                // untranslated.
-                rBuffer.append("#ERR");
-                rBuffer.append(static_cast<sal_Int32>(nError));
-                rBuffer.append('!');
-                return;
-            }
+            return ocNone;
+    }
+}
+
+void FormulaCompiler::AppendErrorConstant( OUStringBuffer& rBuffer, FormulaError nError ) const
+{
+    const OpCode eOp = GetErrorConstantOpCode(nError);
+    if (eOp == ocNone)
+    {
+        // Per convention create detailed "#ERRxxx!" constants, always
+        // untranslated.
+        rBuffer.append("#ERR");
+        rBuffer.append(static_cast<sal_Int32>(nError));
+        rBuffer.append('!');
+        return;
     }
     rBuffer.append( mxSymbols->getSymbol( eOp));
 }

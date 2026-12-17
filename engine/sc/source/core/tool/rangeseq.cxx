@@ -23,9 +23,12 @@
 #include <osl/diagnose.h>
 #include <osl/thread.h>
 
+#include <com/sun/star/sheet/FormulaLanguage.hpp>
 #include <cpo/uno/Any.hxx>
 #include <cpo/uno/Sequence.hxx>
 #include <comphelper/string.hxx>
+#include <formula/FormulaCompiler.hxx>
+#include <formula/errorcodes.hxx>
 #include <rangeseq.hxx>
 #include <document.hxx>
 #include <dociter.hxx>
@@ -60,6 +63,28 @@ static tools::Long lcl_DoubleToLong( double fVal )
         return static_cast<tools::Long>(fInt);
     else
         return 0;       // out of range
+}
+
+namespace
+{
+// Return the fixed English name of a cell error, falling back to Err:<n> for unnamed errors.
+OUString errorText(FormulaError nErr)
+{
+    const OpCode eOp = formula::FormulaCompiler::GetErrorConstantOpCode(nErr);
+    if (eOp != ocNone)
+    {
+        static const formula::FormulaCompiler::OpCodeMapPtr xEnglishMap
+            = formula::FormulaCompiler().GetOpCodeMap(sheet::FormulaLanguage::ENGLISH);
+        return xEnglishMap->getSymbol(eOp);
+    }
+    return u"Err:"_ustr + OUString::number(static_cast<sal_Int32>(nErr));
+}
+}
+
+bool ScRangeToSequence::IsControlError( FormulaError nErr )
+{
+    return nErr == FormulaError::CircularReference || nErr == FormulaError::RetryCircular
+           || nErr == FormulaError::Busy;
 }
 
 bool ScRangeToSequence::FillLongArray( cpo::uno::Any& rAny, ScDocument& rDoc, const ScRange& rRange )
@@ -238,8 +263,8 @@ bool ScRangeToSequence::FillStringArray(cpo::uno::Any& rAny, const ScMatrix* pMa
     return true;
 }
 
-bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, ScDocument& rDoc, const ScRange& rRange,
-                                        bool bAllowNV )
+bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, ScDocument& rDoc,
+                                        const ScRange& rRange, bool bAllowNV, bool bErrorsAsText )
 {
     SCTAB nTab = rRange.aStart.Tab();
     SCCOL nStartCol = rRange.aStart.Col();
@@ -268,10 +293,16 @@ bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, ScDocument& rDoc, c
                 continue;
             }
 
-            if (aCell.getType() == CELLTYPE_FORMULA && aCell.getFormula()->GetErrCode() != FormulaError::NONE)
+            const FormulaError nErr = aCell.getType() == CELLTYPE_FORMULA
+                                          ? aCell.getFormula()->GetErrCode()
+                                          : FormulaError::NONE;
+            if (nErr != FormulaError::NONE)
             {
-                // if NV is allowed, leave empty for errors
-                bHasErrors = true;
+                // Keep control errors as errors instead of passing them as text.
+                if (bErrorsAsText && !IsControlError(nErr))
+                    rElement <<= errorText(nErr);
+                else
+                    bHasErrors = true; // if NV is allowed, leave empty for errors
             }
             else if (aCell.getType() == CELLTYPE_FORMULA
                      && aCell.getFormula()->GetCellResultType() == formula::svImage)
@@ -291,7 +322,8 @@ bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, ScDocument& rDoc, c
     return bAllowNV || !bHasErrors;
 }
 
-bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, const ScMatrix* pMatrix, bool bDataTypes )
+bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, const ScMatrix* pMatrix,
+                                        bool bDataTypes, bool bErrorsAsText )
 {
     if (!pMatrix)
         return false;
@@ -317,7 +349,22 @@ bool ScRangeToSequence::FillMixedArray( cpo::uno::Any& rAny, const ScMatrix* pMa
             }
             else
             {
-                double fVal = pMatrix->GetDouble( nCol, nRow );
+                double fVal;
+                if (bErrorsAsText)
+                {
+                    // Get sets no interpreter error. GetDouble reports a control error to it.
+                    fVal = pMatrix->Get( nCol, nRow ).fVal;
+                    const FormulaError nErr = GetDoubleErrorValue(fVal);
+                    if (IsControlError(nErr))
+                        fVal = pMatrix->GetDouble( nCol, nRow );
+                    else if (nErr != FormulaError::NONE)
+                    {
+                        pColAry[nCol] <<= errorText(nErr);
+                        continue;
+                    }
+                }
+                else
+                    fVal = pMatrix->GetDouble( nCol, nRow );
                 if (bDataTypes && pMatrix->IsBoolean( nCol, nRow ))
                     pColAry[nCol] <<= fVal != 0.0;
                 else

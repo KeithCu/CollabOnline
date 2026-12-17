@@ -21,6 +21,7 @@
 #include <global.hxx>
 #include <callform.hxx>
 #include <addincol.hxx>
+#include <org/collaboraoffice/sheet/AddInFunctionCapability.hpp>
 #include <formula/token.hxx>
 #include <unotools/charclass.hxx>
 #include <osl/diagnose.h>
@@ -503,9 +504,14 @@ formula::ParamClass ScParameterClassification::GetExternalParameterType(const Fo
                 const ScAddInArgDesc* pArgs = pFuncData->GetArguments();
                 if ( nParameter >= nCount &&
                         pArgs[nCount-1].eType == SC_ADDINARG_VARARGS )
-                    eRet = Value;
-                    // last arg is sequence, optional "any"s, we simply can't
-                    // determine the type
+                {
+                    // Vararg positions past the declared count are Value by default, or Reference
+                    // with REFERENCE_VARARGS to keep range arguments uniterated.
+                    eRet = pFuncData->HasCapability(
+                               org::collaboraoffice::sheet::AddInFunctionCapability::REFERENCE_VARARGS)
+                               ? Reference
+                               : Value;
+                }
                 if ( eRet == Unknown )
                 {
                     if ( nParameter >= nCount )

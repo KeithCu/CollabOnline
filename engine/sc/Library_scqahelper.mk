@@ -74,6 +74,7 @@ $(eval $(call gb_Library_add_exception_objects,scqahelper,\
 	sc/qa/unit/helper/scfiltertestbase \
 	sc/qa/unit/helper/sctiledrenderingtest \
 	sc/qa/unit/helper/sctestviewcallback \
+	sc/qa/unit/helper/testaddin \
 	sc/qa/unit/functions_test \
 ))
 
