@@ -96,7 +96,7 @@ double MatrixDiv(const double& lhs, const double& rhs)
 
 double MatrixPow(const double& lhs, const double& rhs)
 {
-    return ::pow( lhs,rhs);
+    return sc::power( lhs,rhs);
 }
 
 // Multiply n x m Mat A with m x l Mat B to n x l Mat R
@@ -2352,7 +2352,11 @@ void ScInterpreter::ScDiv()
         pMat1 = GetMatrix();
     else
     {
+        // Of two error operands the left one is the result.
+        const FormulaError nErr2 = nGlobalError;
+        nGlobalError = FormulaError::NONE;
         fVal1 = GetDouble();
+        SetError(nErr2);
         switch ( nCurFmtType )
         {
             case SvNumFormatType::CURRENCY :
@@ -2428,7 +2432,13 @@ void ScInterpreter::ScPow()
     if ( GetStackType() == svMatrix )
         pMat1 = GetMatrix();
     else
+    {
+        // Of two error operands the left one is the result.
+        const FormulaError nErr2 = nGlobalError;
+        nGlobalError = FormulaError::NONE;
         fVal1 = GetDouble();
+        SetError(nErr2);
+    }
     if (pMat1 && pMat2)
     {
         ScMatrixRef pResMat = lcl_MatrixCalculation( *pMat1, *pMat2, this, MatrixPow);

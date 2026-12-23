@@ -29,6 +29,10 @@ static double err_pow(const double& fVal1, const double& fVal2)
 
 double power(const double& fVal1, const double& fVal2)
 {
+    if (std::isnan(fVal1))
+        return fVal1;
+    if (std::isnan(fVal2))
+        return fVal2;
     double fPow;
     if (fVal1 < 0 && fVal2 != 0.0)
     {
