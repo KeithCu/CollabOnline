@@ -1019,6 +1019,30 @@ sc::RangeMatrix ScInterpreter::CompareMat( ScQueryOp eOp, sc::CompareOptions* pO
     if (nGlobalError != FormulaError::NONE)
     {
         nCurFmtType = nFuncFmtType = SvNumFormatType::LOGICAL;
+        // Fill a matrix of the operands' size with the error. Skip for query callers, which
+        // discard the matrix.
+        if (!pOptions && (aMat[0].mpMat || aMat[1].mpMat))
+        {
+            SCSIZE nC, nR;
+            if (aMat[0].mpMat && aMat[1].mpMat)
+            {
+                SCSIZE nC1, nR1;
+                aMat[0].mpMat->GetDimensions(nC, nR);
+                aMat[1].mpMat->GetDimensions(nC1, nR1);
+                nC = std::max(nC, nC1);
+                nR = std::max(nR, nR1);
+            }
+            else
+            {
+                // Preserve the matrix operand's source range for implicit intersection in plain
+                // cells. Replace its matrix below.
+                aRes = aMat[aMat[0].mpMat ? 0 : 1];
+                aRes.mpMat->GetDimensions(nC, nR);
+            }
+            aRes.mpMat = GetNewMat(nC, nR, /*bEmpty*/true);
+            if (aRes.mpMat && nC && nR)
+                aRes.mpMat->FillDouble(CreateDoubleError(nGlobalError), 0, 0, nC - 1, nR - 1);
+        }
         return aRes;
     }
 

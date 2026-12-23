@@ -4042,6 +4042,39 @@ bool IsErrFunc(OpCode oc)
     }
 }
 
+// Test whether the token consuming the error on top of the stack expects an array
+// operand, allowing elementwise operators to spread the error over a matrix sibling.
+bool errorIsMatrixOperand(const formula::FormulaTokenIterator& rCode)
+{
+    formula::FormulaTokenIterator aCode(rCode);
+    // Track the error token's stack depth across subsequent RPN tokens until the consuming
+    // token is reached. Its parameter class at that position decides whether the error spreads.
+    sal_uInt16 nDepth = 1;
+    for (;;)
+    {
+        const formula::FormulaToken* pNext = aCode.Next();
+        if (!pNext)
+            return false;
+        const OpCode eOp = pNext->GetOpCode();
+        const sal_uInt16 nParams = pNext->GetParamCount();
+        if (nDepth <= nParams)
+        {
+            return ScParameterClassification::GetParameterType(pNext, nParams - nDepth)
+                   == formula::ParamClass::Array;
+        }
+        nDepth = static_cast<sal_uInt16>(nDepth - nParams + 1);
+        if (FormulaCompiler::IsOpCodeJumpCommand(eOp))
+        {
+            // Skip past the jump construct. Only one branch runs and leaves a single result.
+            const short* pJump = static_cast<const FormulaJumpToken*>(pNext)->GetJump();
+            const short nEnd = pJump[pJump[0]];
+            if (nEnd < aCode.GetPC())
+                return false;
+            aCode.Jump(nEnd, nEnd);
+        }
+    }
+}
+
 } //namespace
 
 void ScInterpreter::DispatchOpCode( OpCode eOp )
@@ -4728,7 +4761,15 @@ StackVar ScInterpreter::Interpret()
                 }
             }
             if ( nErrorFunction >= nErrorFunctionCount )
-                ++nErrorFunction;   // that's it, error => terminate
+            {
+                // Spread a non-Busy error across an array-formula operator's matrix operand.
+                // A Busy error still ends the formula: the result is pending, not a value to spread.
+                if (nGlobalError != FormulaError::Busy && sp && GetStackType() == svError
+                    && bMatrixFormula && errorIsMatrixOperand(aCode))
+                    nGlobalError = FormulaError::NONE;
+                else
+                    ++nErrorFunction;   // that's it, error => terminate
+            }
             else if (nErrorFunctionCount && sp && GetStackType() == svError)
             {
                 // Clear global error if we have an individual error result, so

@@ -21,13 +21,20 @@
 
 #include <formula/errorcodes.hxx>
 
+#include <cmath>
+
 namespace sc {
 
 /** Return fNumerator/fDenominator if fDenominator!=0 else #DIV/0! error coded
-    into double.
+    into double. Return a NaN operand (Calc's error encoding) unchanged, checking
+    fNumerator first.
  */
 inline double div( const double& fNumerator, const double& fDenominator )
 {
+    if (std::isnan(fNumerator))
+        return fNumerator;
+    if (std::isnan(fDenominator))
+        return fDenominator;
     return (fDenominator != 0.0) ? (fNumerator / fDenominator) :
         CreateDoubleError( FormulaError::DivisionByZero);
 }
@@ -61,7 +68,8 @@ inline double divide( const double& fNumerator, const double& fDenominator )
 /** Return pow(fVal1,fVal2) with error handling.
 
     If an error was detected, a coded double error of
-    FormulaError::IllegalFPOperation is returned.
+    FormulaError::IllegalFPOperation is returned. Return a NaN operand unchanged,
+    checking fVal1 first. A NaN without an error code decodes as #NUM!.
  */
 double power( const double& fVal1, const double& fVal2 );
 

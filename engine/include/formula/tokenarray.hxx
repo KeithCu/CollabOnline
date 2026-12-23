@@ -566,6 +566,7 @@ class FORMULA_DLLPUBLIC FormulaTokenIterator
 
 public:
     FormulaTokenIterator( const FormulaTokenArray& );
+    FormulaTokenIterator( const FormulaTokenIterator& ) = default;
    ~FormulaTokenIterator();
     void    Reset();
     const   FormulaToken* Next();

@@ -13,6 +13,7 @@
 
 #include <compiler.hxx>
 #include <formulacell.hxx>
+#include <math.hxx>
 #include <patattr.hxx>
 #include <scitems.hxx>
 #include <scopetools.hxx>
@@ -24,7 +25,10 @@
 #include <svl/numformat.hxx>
 #include <svl/zforlist.hxx>
 
+#include <limits>
 #include <memory>
+#include <string_view>
+#include <vector>
 
 using namespace formula;
 
@@ -584,6 +588,329 @@ CPPUNIT_TEST_FIXTURE(TestSpilledRange, testSpilledFormulaKeepsItsResultWhenRecal
         const double fRandom = m_pDoc->GetValue(ScAddress(0, 4, 0));
         CPPUNIT_ASSERT_EQUAL(fRandom, m_pDoc->GetValue(ScAddress(1, 4, 0)));
         CPPUNIT_ASSERT_EQUAL(fRandom, m_pDoc->GetValue(ScAddress(2, 4, 0)));
+    }
+
+    m_pDoc->DeleteTab(0);
+}
+
+namespace
+{
+// Enter rFormula at rPos as a formula eligible to promote to a dynamic-array master.
+ScFormulaCell* insertEligibleFormula(ScDocument& rDoc, const ScAddress& rPos,
+                                     const OUString& rFormula)
+{
+    ScCompiler aComp(rDoc, rPos, rDoc.GetGrammar(), false, false);
+    auto pCell = new ScFormulaCell(rDoc, rPos, aComp.CompileString(rFormula));
+    pCell->SetAutoDynamicArrayEligible(true);
+    rDoc.SetFormulaCell(rPos, pCell);
+    return pCell;
+}
+}
+
+// Error cases: error operands
+// Combining a 3x1 spill with a one-cell error should yield a 3x1 error matrix for every
+// elementwise operator in either order, across collapsed masters, plain formulas, static
+// 1x1 arrays, and NA().
+CPPUNIT_TEST_FIXTURE(TestSpilledRange, testDynamicArrayErrorOperandKeepsSpillSize)
+{
+    const ScAddress aC1(2, 0, 0);
+    const ScAddress aH1(7, 0, 0);
+    sc::AutoCalcSwitch aACSwitchOff(*m_pDoc, false);
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+    // Use #N/A because an operator's own #DIV/0! or a power identity cannot produce it.
+    // E1:E3 holds 1 and 0, and G2 is empty.
+    m_pDoc->SetValue(ScAddress(0, 0, 0), 1.0);
+    m_pDoc->SetValue(ScAddress(0, 1, 0), 0.0);
+    m_pDoc->SetValue(ScAddress(0, 2, 0), 30.0);
+    m_pDoc->SetValue(ScAddress(6, 0, 0), 1.0);
+    m_pDoc->SetValue(ScAddress(6, 2, 0), 0.0);
+
+    // C1 is a master collapsed to a 1x1 #N/A, H1 a plain formula, I1 a static 1x1 array,
+    // and E1 a 3x1 spill.
+    insertEligibleFormula(*m_pDoc, aC1, u"=IF(B1;A1:A3;NA())"_ustr);
+    insertEligibleFormula(*m_pDoc, ScAddress(4, 0, 0), u"=A1:A3"_ustr);
+    m_pDoc->SetString(aH1, u"=NA()"_ustr);
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    m_pDoc->InsertMatrixFormula(8, 0, 8, 0, aMark, u"=NA()"_ustr);
+
+    {
+        sc::AutoCalcSwitch aACSwitchOn(*m_pDoc, true);
+        m_pDoc->CalcAll();
+    }
+    CPPUNIT_ASSERT(m_pDoc->GetFormulaCell(aC1)->IsDynamicArrayMaster());
+    CPPUNIT_ASSERT(!m_pDoc->GetFormulaCell(aH1)->IsDynamicArrayMaster());
+
+    static constexpr std::u16string_view aOperators[] = { u"+", u"-", u"*", u"/",
+                                                          u"^", u"&", u"=", u"<" };
+    static constexpr std::u16string_view aErrors[] = { u"C1#", u"H1#", u"I1#", u"C1", u"NA()" };
+    SCCOL nCol = 10;
+    std::vector<ScAddress> aMasters;
+    for (const auto& rOperator : aOperators)
+    {
+        const OUString aOperator(rOperator);
+        for (const auto& rError : aErrors)
+        {
+            const OUString aError(rError);
+            aMasters.emplace_back(nCol++, 0, 0);
+            insertEligibleFormula(*m_pDoc, aMasters.back(), u"=E1# " + aOperator + u" " + aError);
+            aMasters.emplace_back(nCol++, 0, 0);
+            insertEligibleFormula(*m_pDoc, aMasters.back(),
+                                  u"=" + aError + u" " + aOperator + u" E1#");
+        }
+    }
+    // Test plain ranges beside the error below rows 1-3 to avoid implicit intersection.
+    // G2 is empty.
+    for (const auto& rOperator : { u"/"_ustr, u"^"_ustr, u"+"_ustr })
+    {
+        for (const auto& rRange : { u"E1:E3"_ustr, u"G1:G3"_ustr })
+        {
+            aMasters.emplace_back(nCol++, 4, 0);
+            insertEligibleFormula(*m_pDoc, aMasters.back(),
+                                  u"=" + rRange + u" " + rOperator + u" C1#");
+            aMasters.emplace_back(nCol++, 4, 0);
+            insertEligibleFormula(*m_pDoc, aMasters.back(), u"=C1# " + rOperator + u" " + rRange);
+        }
+    }
+
+    // A plain cell is not an array formula: an error inside an array parameter still ends it.
+    const ScAddress aK7(10, 6, 0);
+    m_pDoc->SetString(aK7, u"=ROWS(TRANSPOSE(A1:A3+NA()))"_ustr);
+
+    {
+        sc::AutoCalcSwitch aACSwitchOn(*m_pDoc, true);
+        m_pDoc->CalcAll();
+    }
+
+    for (const ScAddress& rMaster : aMasters)
+    {
+        ScFormulaCell* pCell = m_pDoc->GetFormulaCell(rMaster);
+        CPPUNIT_ASSERT(pCell);
+        const OString aFormula = pCell->GetFormula().toUtf8();
+        SCCOL nCols = 0;
+        SCROW nRows = 0;
+        pCell->GetMatColsRows(nCols, nRows);
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(aFormula.getStr(), static_cast<SCCOL>(1), nCols);
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(aFormula.getStr(), static_cast<SCROW>(3), nRows);
+        for (SCROW nRow = 0; nRow < 3; ++nRow)
+            CPPUNIT_ASSERT_EQUAL_MESSAGE(
+                aFormula.getStr(), FormulaError::NotAvailable,
+                m_pDoc->GetErrCode(ScAddress(rMaster.Col(), rMaster.Row() + nRow, 0)));
+    }
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(aK7));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// A pending #BUSY! one-cell error beside a matrix operand should end the array formula
+// with one #BUSY! instead of spreading over the matrix.
+CPPUNIT_TEST_FIXTURE(TestSpilledRange, testBusyErrorOperandEndsArrayFormula)
+{
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+    m_pDoc->SetValue(ScAddress(0, 0, 0), 1.0);
+    m_pDoc->SetValue(ScAddress(0, 1, 0), 0.0);
+    m_pDoc->SetValue(ScAddress(0, 2, 0), 30.0);
+
+    // Give B5 a pending result.
+    const ScAddress aB5(1, 4, 0);
+    m_pDoc->SetString(aB5, u"=1"_ustr);
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(aB5));
+    ScFormulaCell* pB5 = m_pDoc->GetFormulaCell(aB5);
+    CPPUNIT_ASSERT(pB5);
+    pB5->SetResultError(FormulaError::Busy);
+
+    const ScAddress aD5(3, 4, 0);
+    ScFormulaCell* pD5 = insertEligibleFormula(*m_pDoc, aD5, u"=B5#+A1:A3"_ustr);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::Busy, m_pDoc->GetErrCode(aD5));
+    CPPUNIT_ASSERT(!pD5->GetMatrix());
+    SCCOL nCols = 0;
+    SCROW nRows = 0;
+    pD5->GetMatColsRows(nCols, nRows);
+    CPPUNIT_ASSERT_EQUAL(static_cast<SCCOL>(1), nCols);
+    CPPUNIT_ASSERT_EQUAL(static_cast<SCROW>(1), nRows);
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Division and power should return an error operand unchanged, checking the first
+// operand first rather than producing #DIV/0!, #NUM!, or a power identity.
+CPPUNIT_TEST_FIXTURE(TestSpilledRange, testDivPowerErrorOperand)
+{
+    const double fError = CreateDoubleError(FormulaError::NotAvailable);
+    const double fOther = CreateDoubleError(FormulaError::NoRef);
+
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, GetDoubleErrorValue(sc::div(fError, 2.0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, GetDoubleErrorValue(sc::div(fError, 0.0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, GetDoubleErrorValue(sc::div(2.0, fError)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, GetDoubleErrorValue(sc::div(0.0, fError)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, GetDoubleErrorValue(sc::div(fError, fOther)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::DivisionByZero, GetDoubleErrorValue(sc::div(1.0, 0.0)));
+    CPPUNIT_ASSERT_EQUAL(0.5, sc::div(1.0, 2.0));
+
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable,
+                         GetDoubleErrorValue(sc::power(fError, 0.0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable,
+                         GetDoubleErrorValue(sc::power(1.0, fError)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable,
+                         GetDoubleErrorValue(sc::power(-2.0, fError)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable,
+                         GetDoubleErrorValue(sc::power(fError, fOther)));
+    CPPUNIT_ASSERT_EQUAL(8.0, sc::power(2.0, 3.0));
+
+    // A quiet NaN without an error code should decode as #NUM!, including for power identities.
+    const double fNaN = std::numeric_limits<double>::quiet_NaN();
+    CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalFPOperation,
+                         GetDoubleErrorValue(sc::power(fNaN, 2.0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalFPOperation,
+                         GetDoubleErrorValue(sc::power(fNaN, 0.0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalFPOperation,
+                         GetDoubleErrorValue(sc::power(1.0, fNaN)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::IllegalFPOperation, GetDoubleErrorValue(sc::div(fNaN, 2.0)));
+}
+
+// Scalar / and ^ with two error cells should give the left cell's error. With one
+// error cell on the right they should give that error.
+CPPUNIT_TEST_FIXTURE(TestSpilledRange, testScalarDivPowerLeftErrorOperandWins)
+{
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+    const ScAddress aA1(0, 0, 0);
+    const ScAddress aB1(1, 0, 0);
+    // A1 is #N/A and B1 is #REF!, which neither / nor ^ produces.
+    m_pDoc->SetString(aA1, u"=NA()"_ustr);
+    m_pDoc->SetString(aB1, u"=Z1#"_ustr);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(aA1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoRef, m_pDoc->GetErrCode(aB1));
+
+    const ScAddress aC1(2, 0, 0);
+    const ScAddress aC2(2, 1, 0);
+    const ScAddress aC3(2, 2, 0);
+    const ScAddress aC4(2, 3, 0);
+    m_pDoc->SetString(aC1, u"=A1/B1"_ustr);
+    m_pDoc->SetString(aC2, u"=A1^B1"_ustr);
+    m_pDoc->SetString(aC3, u"=2/B1"_ustr);
+    m_pDoc->SetString(aC4, u"=2^B1"_ustr);
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(aC1));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(aC2));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoRef, m_pDoc->GetErrCode(aC3));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NoRef, m_pDoc->GetErrCode(aC4));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// Error elements in a matrix operand should remain unchanged under / and ^ instead of
+// becoming #DIV/0! or 1.
+CPPUNIT_TEST_FIXTURE(TestSpilledRange, testMatrixElementErrorThroughDivPower)
+{
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+    m_pDoc->SetString(ScAddress(0, 0, 0), u"=NA()"_ustr);
+    m_pDoc->SetValue(ScAddress(0, 1, 0), 2.0);
+    m_pDoc->SetValue(ScAddress(0, 2, 0), 3.0);
+    m_pDoc->SetValue(ScAddress(1, 0, 0), 0.0);
+    m_pDoc->SetValue(ScAddress(1, 1, 0), 0.0);
+    m_pDoc->SetValue(ScAddress(1, 2, 0), 0.0);
+
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    m_pDoc->InsertMatrixFormula(2, 0, 2, 2, aMark, u"=A1:A3/0"_ustr);
+    m_pDoc->InsertMatrixFormula(3, 0, 3, 2, aMark, u"=A1:A3^0"_ustr);
+    m_pDoc->InsertMatrixFormula(4, 0, 4, 2, aMark, u"=A1:A3^B1:B3"_ustr);
+
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(ScAddress(2, 0, 0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::DivisionByZero, m_pDoc->GetErrCode(ScAddress(2, 1, 0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::DivisionByZero, m_pDoc->GetErrCode(ScAddress(2, 2, 0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(ScAddress(3, 0, 0)));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(ScAddress(3, 1, 0)));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(ScAddress(3, 2, 0)));
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(ScAddress(4, 0, 0)));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(ScAddress(4, 1, 0)));
+    CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(ScAddress(4, 2, 0)));
+
+    m_pDoc->DeleteTab(0);
+}
+
+// An error element in a matrix comparison should affect only that element in either
+// operand order, leaving other elements compared normally.
+CPPUNIT_TEST_FIXTURE(TestSpilledRange, testMatrixCompareErrorElementStaysInPlace)
+{
+    sc::AutoCalcSwitch aACSwitch(*m_pDoc, true);
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+    m_pDoc->SetValue(ScAddress(0, 0, 0), 1.0);
+    m_pDoc->SetString(ScAddress(0, 1, 0), u"=NA()"_ustr);
+    m_pDoc->SetValue(ScAddress(0, 2, 0), 3.0);
+
+    ScMarkData aMark(m_pDoc->GetSheetLimits());
+    aMark.SelectOneTable(0);
+    m_pDoc->InsertMatrixFormula(2, 0, 2, 2, aMark, u"=A1:A3>2"_ustr);
+    m_pDoc->InsertMatrixFormula(3, 0, 3, 2, aMark, u"=2<A1:A3"_ustr);
+
+    for (SCCOL nCol = 2; nCol <= 3; ++nCol)
+    {
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(ScAddress(nCol, 0, 0)));
+        CPPUNIT_ASSERT_EQUAL(0.0, m_pDoc->GetValue(ScAddress(nCol, 0, 0)));
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable,
+                             m_pDoc->GetErrCode(ScAddress(nCol, 1, 0)));
+        CPPUNIT_ASSERT_EQUAL(FormulaError::NONE, m_pDoc->GetErrCode(ScAddress(nCol, 2, 0)));
+        CPPUNIT_ASSERT_EQUAL(1.0, m_pDoc->GetValue(ScAddress(nCol, 2, 0)));
+    }
+
+    m_pDoc->DeleteTab(0);
+}
+
+// A one-cell error read beside a matrix-valued sibling expression should spread over
+// the matrix.
+CPPUNIT_TEST_FIXTURE(TestSpilledRange, testSpilledRangeOneCellErrorMatrixOperand)
+{
+    sc::AutoCalcSwitch aACSwitchOff(*m_pDoc, false);
+    m_pDoc->InsertTab(0, u"Sheet1"_ustr);
+    m_pDoc->SetValue(ScAddress(0, 0, 0), 10.0);
+    m_pDoc->SetValue(ScAddress(0, 1, 0), 20.0);
+    m_pDoc->SetValue(ScAddress(0, 2, 0), 30.0);
+    m_pDoc->SetValue(ScAddress(1, 0, 0), 0.0);
+    m_pDoc->SetValue(ScAddress(1, 1, 0), 1.0);
+    m_pDoc->SetValue(ScAddress(2, 0, 0), 1.0);
+    m_pDoc->SetValue(ScAddress(2, 1, 0), 2.0);
+    m_pDoc->SetValue(ScAddress(2, 2, 0), 3.0);
+
+    const ScAddress aE1(4, 0, 0);
+    insertEligibleFormula(*m_pDoc, aE1, u"=IF(B1;A1:A3;NA())"_ustr);
+
+    {
+        sc::AutoCalcSwitch aACSwitchOn(*m_pDoc, true);
+        m_pDoc->CalcAll();
+    }
+    CPPUNIT_ASSERT_EQUAL(FormulaError::NotAvailable, m_pDoc->GetErrCode(aE1));
+
+    // Enter below C1:C3 to avoid implicit intersection.
+    const ScAddress aK5(10, 4, 0);
+    const ScAddress aM5(12, 4, 0);
+    const ScAddress aO5(14, 4, 0);
+    const ScAddress aQ5(16, 4, 0);
+    insertEligibleFormula(*m_pDoc, aK5, u"=E1#+C1:C3*2"_ustr);
+    insertEligibleFormula(*m_pDoc, aM5, u"=E1#+SORT(C1:C3)"_ustr);
+    insertEligibleFormula(*m_pDoc, aO5, u"=E1#+IF(B2;C1:C3;C1:C3)"_ustr);
+    insertEligibleFormula(*m_pDoc, aQ5, u"=IF(B2;E1#;0)+C1:C3"_ustr);
+    {
+        sc::AutoCalcSwitch aACSwitchOn(*m_pDoc, true);
+        m_pDoc->CalcAll();
+    }
+
+    for (const ScAddress& rMaster : { aK5, aM5, aO5, aQ5 })
+    {
+        ScFormulaCell* pCell = m_pDoc->GetFormulaCell(rMaster);
+        CPPUNIT_ASSERT(pCell);
+        const OString aFormula = pCell->GetFormula().toUtf8();
+        SCCOL nCols = 0;
+        SCROW nRows = 0;
+        pCell->GetMatColsRows(nCols, nRows);
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(aFormula.getStr(), static_cast<SCCOL>(1), nCols);
+        CPPUNIT_ASSERT_EQUAL_MESSAGE(aFormula.getStr(), static_cast<SCROW>(3), nRows);
+        for (SCROW nRow = 0; nRow < 3; ++nRow)
+            CPPUNIT_ASSERT_EQUAL_MESSAGE(
+                aFormula.getStr(), FormulaError::NotAvailable,
+                m_pDoc->GetErrCode(ScAddress(rMaster.Col(), rMaster.Row() + nRow, 0)));
     }
 
     m_pDoc->DeleteTab(0);
